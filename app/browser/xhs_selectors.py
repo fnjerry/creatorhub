@@ -91,16 +91,124 @@ SELECTOR_GROUPS: Mapping[str, tuple[SelectorCandidate, ...]] = MappingProxyType(
         _css("publish_page_button", ".publish-page-publish-btn button"),
         _text("publish_note_text", "发布笔记"),
     ),
+    "publish.draft": (
+        _css("publish_draft_leave_btn", 'button:has-text("暂存离开")'),
+        _css("publish_draft_save_btn", 'button:has-text("存草稿")'),
+        _css("publish_draft_save2_btn", 'button:has-text("保存草稿")'),
+        _css("publish_draft_submit_btn", '.submit button.cancel, .publish-page-publish-btn button.cancel'),
+        _text("publish_draft_leave_text", "暂存离开", exact=True),
+        _text("publish_draft_save_text", "存草稿", exact=True),
+    ),
+    "publish.cover_trigger": (
+        # 2026 creator.xiaohongshu.com video publish page:
+        # Static heading is `div.cover-plugin-title` ("设置封面"); clickable cover card
+        # is `div.cover-plugin-preview div.default` whose hover reveals `div.cover-edit-entry` ("编辑封面").
+        # Legacy layouts use `div.upload-cover` or `div.noCover.uploadCover`.
+        _css("cover_edit_entry", "div.cover-edit-entry"),
+        _css("cover_plugin_default", "div.cover-plugin-preview div.default"),
+        _css("cover_upload_div", "div.upload-cover"),
+        _css("cover_nocover_upload", "div.noCover.uploadCover"),
+        _css("cover_plugin_default_pointer", "div.cover-plugin-preview div.default.pointer"),
+        _css("cover_edit_btn", '.cover-container :text-is("编辑封面"), .cover-container :text-is("修改封面")'),
+        _css("cover_change_btn", '.cover-container :text-is("更换封面")'),
+        _css("cover_upload_btn", '.cover-container :text-is("上传封面")'),
+        _css("cover_any_edit_btn", 'button:has-text("编辑封面"), button:has-text("修改封面")'),
+        _css("cover_any_change_btn", 'button:has-text("更换封面")'),
+        _css("cover_class_upload", '[class*="upload-cover"], [class*="uploadCover"]'),
+        _css("cover_class_edit", '[class*="cover-edit-entry"], [class*="cover-edit"], [class*="edit-cover"]'),
+        _text("cover_edit_new_text", "编辑封面", exact=True),
+        _text("cover_edit_text", "修改封面", exact=True),
+        _text("cover_change_text", "更换封面", exact=True),
+        _text("cover_upload_cover_text", "上传封面", exact=True),
+    ),
+    "publish.cover_upload": (
+        _css("cover_modal_upload_tab", '.d-modal :text-is("上传封面"), [role="dialog"] :text-is("上传封面")'),
+        _css("cover_modal_local_btn", '.d-modal :text-is("本地上传"), [role="dialog"] :text-is("本地上传")'),
+        _css("cover_modal_upload_img", '.d-modal :text-is("上传图片"), [role="dialog"] :text-is("上传图片")'),
+        _css("cover_modal_custom_tab", '.d-modal :text-is("自定义封面"), [role="dialog"] :text-is("自定义封面")'),
+        _text("cover_upload_text", "上传封面", exact=True),
+        _text("cover_local_text", "本地上传", exact=True),
+    ),
+    "publish.cover_confirm": (
+        _css("cover_modal_footer_confirm", 'div.d-modal-footer :text-is("确定"), div.d-modal-footer button:has-text("确定")'),
+        _css("cover_modal_footer_done", 'div.d-modal-footer :text-is("完成"), div.d-modal-footer button:has-text("完成")'),
+        _css("cover_modal_footer_ok", 'div.d-modal-footer :text-is("确认"), div.d-modal-footer button:has-text("确认")'),
+        _css("cover_modal_confirm_btn", '.d-modal button:has-text("确定"), [role="dialog"] button:has-text("确定")'),
+        _css("cover_modal_done_btn", '.d-modal button:has-text("完成"), [role="dialog"] button:has-text("完成")'),
+        _css("cover_modal_ok_btn", '.d-modal button:has-text("确认"), [role="dialog"] button:has-text("确认")'),
+        _css("cover_modal_confirm_span", '.d-modal :text-is("确定"), [role="dialog"] :text-is("确定")'),
+        _css("cover_modal_done_span", '.d-modal :text-is("完成"), [role="dialog"] :text-is("完成")'),
+        _text("cover_confirm_text", "确定", exact=True),
+        _text("cover_done_text", "完成", exact=True),
+    ),
     "publish.progress": (
         _css(
             "upload_progress_class",
             '[class*="upload"][class*="progress"]',
         ),
         _css("upload_progress_role", '[role="progressbar"]'),
+        _css("img_upload_area_uploading", ".img-upload-area .uploading"),
+        _css("img_list_uploading", ".img-list .img-container .uploading"),
         _text("upload_in_progress_text", "上传中"),
         _text("upload_processing_text", "处理中"),
     ),
+    "comment.trigger": (
+        # Xiaohongshu's explore note detail page renders a collapsed .engage-bar
+        # where .not-active.inner-when-not-active overlays p#content-textarea
+        # until clicked to expand the composer and reveal button.submit.
+        _css(
+            "comment_trigger_not_active",
+            ".engage-bar .not-active.inner-when-not-active",
+        ),
+        _css(
+            "comment_trigger_inner_not_active",
+            ".engage-bar .inner-when-not-active",
+        ),
+        _css(
+            "comment_trigger_content_edit_not_active",
+            "div.input-box div.content-edit .not-active",
+        ),
+        _css(
+            "comment_trigger_say_something",
+            '.engage-bar .content-edit:has-text("说点什么")',
+        ),
+        _css(
+            "comment_trigger_chat_wrapper",
+            ".engage-bar .chat-wrapper",
+        ),
+    ),
     "comment.editor": (
+        # Live Xiaohongshu explore detail pages mount p#content-textarea.content-input
+        # inside .engage-bar > .input-box > .content-edit without a placeholder attribute.
+        _css(
+            "comment_editor_content_textarea_id",
+            '#content-textarea[contenteditable="true"]',
+        ),
+        _css(
+            "comment_editor_content_textarea",
+            "#content-textarea",
+        ),
+        _css(
+            "comment_editor_content_input",
+            'div.input-box div.content-edit p.content-input[contenteditable="true"]',
+        ),
+        _css(
+            "comment_editor_engage_bar_contenteditable",
+            '.engage-bar .content-edit [contenteditable="true"]',
+        ),
+        _css(
+            "comment_editor_input_box_contenteditable",
+            'div.input-box [contenteditable="true"]',
+        ),
+        _css(
+            "comment_editor_contenteditable_say",
+            '[contenteditable="true"][placeholder*="说点什么"]',
+        ),
+        _css(
+            "comment_editor_contenteditable_data_placeholder",
+            '[contenteditable="true"][data-placeholder*="说点什么"], '
+            '[contenteditable="true"][data-placeholder*="评论"]',
+        ),
         _css(
             "comment_editor_contenteditable",
             '[contenteditable="true"][placeholder*="评论"]',
@@ -113,6 +221,10 @@ SELECTOR_GROUPS: Mapping[str, tuple[SelectorCandidate, ...]] = MappingProxyType(
         _css("comment_textarea", '[class*="comment"] textarea'),
     ),
     "comment.submit": (
+        _css("comment_engage_bar_submit", ".engage-bar button.submit"),
+        _css("comment_bottom_submit", "div.bottom button.submit"),
+        _css("comment_engage_bar_send", '.engage-bar button:has-text("发送")'),
+        _css("comment_submit_class", "button.btn.submit"),
         _css("comment_send_button", 'button:has-text("发送")'),
         _css("comment_send_class", '[class*="comment-send"]'),
         _css("comment_submit_button", 'button[type="submit"]'),

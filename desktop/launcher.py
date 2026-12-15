@@ -1,6 +1,6 @@
 """Windows desktop entry point. Source mode uses the same isolated user data.
 
-The frozen executable also hosts --serve and --smoke-test child modes; it never
+The frozen executable also hosts --serve child mode; it never
 attempts to run `sys.executable -m ...` as if a frozen bootloader were Python.
 """
 from __future__ import annotations
@@ -126,6 +126,20 @@ def utf8_child_environment(**overrides: str) -> dict[str, str]:
     return env
 
 
+def open_service_stdio_log(home: Path):
+    """Rotate at most one previous child stdio log so logs/ never grows unbounded."""
+    logs_dir = home / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    current = logs_dir / "service-stdio.log"
+    previous = logs_dir / "service-stdio.prev.log"
+    if current.is_file():
+        try:
+            current.replace(previous)
+        except OSError:
+            pass
+    return current.open("w", encoding="utf-8", errors="backslashreplace")
+
+
 def configure_process_streams(home: Path) -> None:
     """Make frozen and redirected output independent of the Windows code page."""
     if sys.stdout is None or sys.stderr is None:
@@ -164,6 +178,7 @@ def serve(home: Path, session: str, install_browser: bool, parent_pid=0) -> int:
 def _serve(home: Path, session: str, install_browser: bool) -> int:
     os.chdir(home)
     os.environ["CREATORHUB_CONFIG_PATH"] = str(home / "config.yaml")
+    os.environ.setdefault("CREATORHUB_LOG_DIR", str(home / "logs"))
     os.environ.pop("DY_CONFIG_PATH", None)
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(home / "browsers")
     docs = resources() / "desktop-guide"
@@ -192,7 +207,7 @@ def _serve(home: Path, session: str, install_browser: bool) -> int:
     temp = state.with_suffix(".tmp")
     temp.write_text(json.dumps({"port": port}), encoding="utf-8")
     temp.replace(state)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, workers=1, log_config=None))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, workers=1, access_log=False, log_config=None))
     stop = home / "runtime" / f"{session}.stop"
     def watch_stop():
         while not server.should_exit:
@@ -211,68 +226,208 @@ def _serve(home: Path, session: str, install_browser: bool) -> int:
     return 0
 
 
-def smoke_test() -> int:
-    # Import all application dependencies and resolve bundled assets in an
-    # isolated directory, without starting jobs, signing in or making requests.
-    import tempfile
-    previous = Path.cwd()
-    with tempfile.TemporaryDirectory() as temp:
-        try:
-            os.chdir(temp)
-            os.environ["CREATORHUB_CONFIG_PATH"] = str(Path(temp) / "absent.yaml")
-            from app.main import app, WEB_DIR
-            from patchright._impl._driver import compute_driver_executable
-            from imageio_ffmpeg import get_ffmpeg_exe
-            from patchright.sync_api import sync_playwright
-            import tkinter as tk
-            import pystray
-            assert app and (WEB_DIR / "workbench.js").is_file()
-            assert (resources() / "config.example.yaml").is_file()
-            assert (resources() / "desktop-guide" / "xhs" / "index.html").is_file()
-            if os.name == "nt" and getattr(sys, "frozen", False):
-                updater = resources() / "desktop" / "CreatorHubUpdater.exe"
-                assert updater.is_file()
-                from desktop.update_helper import clean_environment
-                subprocess.run([str(updater), "--self-test"], env=clean_environment(),
-                               check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-            assert all(Path(path).is_file() for path in compute_driver_executable())
-            assert Path(get_ffmpeg_exe()).is_file()
-            verify_shared_runtimes()
-            with sync_playwright() as playwright:
-                assert playwright.chromium.executable_path
-            ui = tk.Tk()
-            ui.withdraw()
-            from types import SimpleNamespace
-            from desktop.ui import LauncherView
-            owner = SimpleNamespace(root=ui, **{name: lambda: None for name in (
-                "start", "open_panel", "open_guide", "open_data", "diagnostics", "hide", "close")})
-            view = LauncherView(owner, version())
-            view.phase("ready", "http://127.0.0.1:8000")
-            ui.update_idletasks()
-            ui.destroy()
-            assert pystray.Icon
-        finally:
-            os.chdir(previous)
-    return 0
-
-
 def update_health_check() -> int:
     """Import/resource readiness only; never start services or migrate user data."""
     import tempfile
     previous = Path.cwd()
+    if sys.argv and sys.argv[0]:
+        sys.argv[0] = str(Path(sys.argv[0]).resolve())
     with tempfile.TemporaryDirectory(prefix="creatorhub-health-") as temp:
         try:
             os.chdir(temp)
             os.environ["CREATORHUB_CONFIG_PATH"] = str(Path(temp) / "absent.yaml")
+            import app as app_pkg
             from app.main import app, WEB_DIR
+            from app.platforms._upload_wait import UploadProgressTracker, attach_upload_activity_monitor
+            from app.platforms.douyin import (
+                DouyinClient,
+                DouyinOpenCliClient,
+                is_cli_meta_stale,
+                pick_authorized_cli_client,
+            )
+            from app.platforms.tiktok import TikTokNativeClient
+            from app.platforms.bilibili import BilibiliClient, publish_bilibili, receive_bili_broadcast
+            from app.platforms.rednote import RednoteApiClient, publish_rednote_browser
+            from app.platforms.instagram import InstagramClient, publish_instagram
+            from app.platforms.twitter import TwitterClient, publish_twitter
+            from app.platforms.facebook import FacebookClient, publish_facebook
+            from app.platforms.youtube import YouTubeClient, publish_youtube
+            from app.browser import (
+                channels_fetcher,
+                login_platforms as browser_login_platforms,
+                storage_state as browser_storage_state,
+                tiktok_fetcher,
+                youtube_actions,
+                youtube_fetcher,
+            )
+            from app.browser.backends import ADSPOWER_BACKEND, fingerprint_runtime_compat
+            from app.browser.adspower import AdsPowerCdpBackend, AdsPowerClient
+            from app.browser.identity import webrtc_disable_script
+            from app.browser.ks_fetcher import fetch_ks_creator_profile
+            from app.browser.login_common import _goto_login_page
+            from app.browser.manager import format_browser_launch_error, is_browser_launch_closed_error
+            from app.engine import (
+                collection_comments as engine_collection_comments,
+                comment_watches as engine_comment_watches,
+                download_jobs as engine_download_jobs,
+                feed_downloads as engine_feed_downloads,
+                feed_fetch as engine_feed_fetch,
+                feed_insights as engine_feed_insights,
+                feed_watches as engine_feed_watches,
+                growth_eval as engine_growth_eval,
+                growth_fetch as engine_growth_fetch,
+                growth_watches as engine_growth_watches,
+                health_probes as engine_health_probes,
+                target_scans_social as engine_target_scans_social,
+            )
+            from app.platforms.channels import (
+                CHANNELS_LINK_TYPES,
+                CHANNELS_MARK_TAGS,
+                fetch_channels_publish_meta,
+                normalize_channels_options,
+                open_or_focus_wechat,
+                publish as channels_publish,
+                validate_channels_options,
+            )
+            from app.platforms.channels.local_ca import LocalCaManager
+            from app.platforms.channels.system_proxy import _sanitize_previous_for_self_chain
+            from app.platforms.xhs import comments as xhs_comments, creator_sign as xhs_creator_sign
+            from app.browser.human_interaction import HumanInteractionEngine
+            from app.services import (
+                collections as collections_service,
+                download_paths as download_paths_service,
+                lifecycle as lifecycle_service,
+                login_sessions,
+                media_library as media_library_service,
+                publish_rules as publish_rules_service,
+                session_keepalive,
+                task_liveness as task_liveness_service,
+                task_rules as task_rules_service,
+                thumb_cache,
+            )
+            from app import (
+                ai_copywriting,
+                announcements as app_announcements,
+                adspower_settings,
+                douyin_cli_settings,
+                event_center,
+                media_tools,
+                models as app_models,
+                notification_config,
+                notifier as app_notifier,
+                pacing,
+                reporting,
+                risk,
+                risk_admin,
+                transport_matrix as app_transport_matrix,
+                windowing,
+            )
+            from app.progress_hub import progress_hub
+            from app.logging_setup import configure_logging, read_log_tail
+            from app.diagnostics import build_diagnostic_summary, build_diagnostic_zip
+            from app.transcript import (
+                analyzer as transcript_analyzer,
+                asr as transcript_asr,
+                config as transcript_config,
+                export as transcript_export,
+                media_prep as transcript_media_prep,
+                pipeline as transcript_pipeline,
+            )
+            from app.remix import (
+                compilers as remix_compilers,
+                config as remix_config,
+                director as remix_director,
+                mediagen as remix_mediagen,
+                overlay as remix_overlay,
+                pipeline as remix_pipeline,
+                probe as remix_probe,
+                replicate as remix_replicate,
+                schema as remix_schema,
+                subtitle as remix_subtitle,
+                toolkit as remix_toolkit,
+                tts as remix_tts,
+            )
+            from app.agent import (
+                api as agent_api,
+                mcp_server as agent_mcp_server,
+                media as agent_media,
+                tools as agent_tools,
+                workflows as agent_workflows,
+            )
+            from app.api import (
+                account_works as api_account_works,
+                announcements as api_announcements,
+                browser_runtimes as api_browser_runtimes,
+                diagnostics as api_diagnostics,
+                douyin_cli as api_douyin_cli,
+                feed_collections as api_feed_collections,
+                growth_watches as api_growth_watches,
+                matrix as api_matrix,
+                messages as api_messages,
+                notifications as api_notifications,
+                platform_tools as api_platform_tools,
+                progress as api_progress,
+                publishing as api_publishing,
+                remix as api_remix,
+                settings as api_settings,
+                task_queue as api_task_queue,
+                transcripts as api_transcripts,
+                workbench as api_workbench,
+            )
             from desktop.controller import Controller
-            from desktop.web_shell import ShellServer
+            from desktop.installer_assets import render_brand_icon
+            from desktop.update_network import build_ssl_context
+            from desktop.web_shell import SHELL_ASSET_TYPES, ShellServer
+            import certifi
+            import httpx
+            import socksio
+            import websockets.asyncio.client
+            import yt_dlp
+            from yt_dlp_ejs.yt import solver as yt_dlp_ejs_solver
             from patchright._impl._driver import compute_driver_executable
             from imageio_ffmpeg import get_ffmpeg_exe
             import webview
-            assert app and Controller and ShellServer and webview
-            assert (WEB_DIR / "workbench.js").is_file()
-            for name in ("desktop/web/app.js", "desktop/web/index.html", "config.example.yaml"):
+            channels_js = Path(app_pkg.__file__).parent / "platforms" / "channels" / "js"
+            assert app and UploadProgressTracker and attach_upload_activity_monitor and DouyinClient and DouyinOpenCliClient and pick_authorized_cli_client and is_cli_meta_stale and TikTokNativeClient and LocalCaManager and open_or_focus_wechat and BilibiliClient and receive_bili_broadcast and publish_bilibili and RednoteApiClient and publish_rednote_browser
+            assert douyin_cli_settings.export_douyin_cli_settings and api_douyin_cli.router
+            assert InstagramClient and publish_instagram
+            assert TwitterClient and publish_twitter
+            assert FacebookClient and publish_facebook
+            assert YouTubeClient and publish_youtube and youtube_fetcher and youtube_actions
+            assert channels_fetcher.fetch_channels_works and channels_fetcher.fetch_channels_self_profile and tiktok_fetcher.fetch_tiktok_profile_works
+            assert HumanInteractionEngine and browser_storage_state.capture_context_storage_state and thumb_cache and session_keepalive and ai_copywriting and pacing.PagePacer and reporting._clean_xml_text and risk.classify_platform_error and risk_admin and progress_hub and progress_hub.update_if_exists and progress_hub.remove_by_account
+            assert fingerprint_runtime_compat("150.0.7871.186").get("auto_disable_spoofing") == ("canvas",)
+            assert ADSPOWER_BACKEND == "adspower" and AdsPowerClient and AdsPowerCdpBackend and adspower_settings.get_adspower_config and adspower_settings.public_adspower_config
+            assert webrtc_disable_script and windowing.send_window_to_back and fetch_ks_creator_profile and _goto_login_page and _sanitize_previous_for_self_chain and media_tools.prepared_cover_file and media_tools.cover_to_data_uri
+            assert format_browser_launch_error and is_browser_launch_closed_error and engine_health_probes.HealthProbeMixin._keepalive_failure_backoff_until and collections_service._collection_verify_url and collections_service._collection_content_url and collections_service._collection_comment_ordering and collections_service._collection_comment_query
+            assert engine_download_jobs.MediaDownloadMixin.cancel_content_download and engine_download_jobs._collect_comment_work_ids and engine_download_jobs._format_comment_notification_body and engine_collection_comments.CollectionCommentsMixin.cancel_collection_download and engine_target_scans_social.SocialTargetScanMixin._enrich_youtube_awemes and engine_target_scans_social.SocialTargetScanMixin._persist_social_records and engine_comment_watches.is_placeholder_watch_title and engine_comment_watches.format_douyin_video_watch_meta and engine_comment_watches.douyin_video_author_payload
+            assert login_sessions.has_active_open_browser and login_sessions.close_open_browser_for_account and lifecycle_service._install_win32_proactor_disconnect_fix
+            assert api_browser_runtimes.get_adspower_browser_config and api_browser_runtimes.list_adspower_profiles and api_browser_runtimes.import_account_from_adspower and api_task_queue.batch_delete_tasks and api_task_queue.task_queue_clear_stats and api_task_queue.clear_task_queue and api_task_queue._failure_help and api_account_works.list_work_comments
+            assert CHANNELS_LINK_TYPES and CHANNELS_MARK_TAGS and normalize_channels_options and validate_channels_options and fetch_channels_publish_meta and api_platform_tools.get_channels_publish_meta and channels_publish._find_visible_component_dialog and channels_publish._search_drama and channels_publish._select_drama_in_dialog
+            assert xhs_comments.collect_note_comments and xhs_creator_sign.deterministic_b1_fields and xhs_creator_sign.next_account_sign_count and xhs_creator_sign.account_session_loadts and browser_login_platforms._is_adspower_identity and browser_login_platforms._acquire_login_page and browser_login_platforms._ks_login_modal_visible
+            assert download_paths_service.normalize_user_dir_input and download_paths_service.inspect_download_dir and download_paths_service.ensure_writable_download_dir and download_paths_service.pick_folder_dialog and download_paths_service.picker_supported and api_settings.inspect_download_dir_endpoint and api_settings.pick_download_dir_endpoint and api_settings.open_download_dir_endpoint
+            assert media_library_service.list_library and media_library_service.resolve_refs and media_library_service.verify_selection and media_library_service.warn_reused_media and publish_rules_service.VISIBILITIES and publish_rules_service.check_visibility and task_liveness_service.is_task_live and task_rules_service.login_attention and task_rules_service.validate_monitor_input and api_publishing.browse_library and api_publishing.preflight_single and api_matrix.preflight_matrix and app_transport_matrix.resolve_transport
+            assert "feishu" in app_notifier.CHANNEL_TYPES and app_notifier.record_delivery and app_notifier.send_one and notification_config.NOTIFICATION_EVENTS and any(item.get("key") == "work_growth" for item in notification_config.NOTIFICATION_EVENTS) and notification_config.validate_channel_config and notification_config.config_summary_tags and event_center.WEBHOOK_EVENTS and any(item.get("key") == "work.growth_alert" for item in event_center.WEBHOOK_EVENTS) and event_center.merge_and_validate_headers and event_center.test_webhook_subscription
+            assert api_notifications.notification_meta and api_notifications.list_notification_history and api_notifications.webhook_meta and api_notifications.webhook_stats and api_notifications.test_draft_webhook and app_models.NotificationDeliveryLog and app_models.RemixGenTask and app_models.RemixAsset
+            assert api_progress._register_progress_stream and api_progress._MAX_PROGRESS_STREAMS_PER_CLIENT >= 2 and api_messages._register_dm_stream and api_messages._MAX_DM_STREAMS_PER_CLIENT >= 2 and api_workbench.nav_badges
+            assert api_feed_collections.router and engine_feed_fetch.FEED_PLATFORM_SPECS and len(engine_feed_fetch.FEED_PLATFORM_SPECS) == 11 and engine_feed_watches.ingest_feed_items and engine_feed_downloads.FeedDownloadMixin and engine_feed_insights.compute_feed_insights and engine_feed_insights.work_signal_summary and reporting.build_feed_works_report and app_models.FeedCollectionTask and app_models.FeedWork and app_models.FeedDiscovery
+            assert api_growth_watches.router and api_growth_watches.get_growth_capabilities and api_growth_watches.list_growth_watches and api_growth_watches.get_growth_health_summary and api_growth_watches.compare_work_growth_trends and api_growth_watches.export_growth_watch_xlsx and engine_growth_eval.SUPPORTED_PLATFORMS and len(engine_growth_eval.SUPPORTED_PLATFORMS) == 11 and engine_growth_eval.evaluate_and_persist_samples and engine_growth_eval.format_growth_alert_messages and engine_growth_fetch.fetch_growth_samples and engine_growth_watches.GrowthWatchMixin and reporting.build_growth_watch_report and reporting.build_growth_overview_report and app_models.GrowthWatchIdReservation and app_models.WorkGrowthWatch and app_models.WorkGrowthRule and app_models.WorkTrackedItem and app_models.WorkMetricSnapshot and app_models.WorkGrowthAlertState and app_models.WorkGrowthAlertLog
+            assert configure_logging and read_log_tail and build_diagnostic_summary and build_diagnostic_zip and api_diagnostics and api_announcements.router and app_announcements.build_announcements_response and app_announcements.BUNDLED_ANNOUNCEMENTS_PATH.is_file() and api_matrix and api_matrix.delete_media_hub_items and api_progress and api_transcripts and api_transcripts.cleanup_transcript_local_files and api_remix.router and api_remix.transcribe_remix_project_endpoint and api_remix.apply_project_voice_endpoint and api_remix.list_remix_voices_endpoint and api_remix.submit_mediagen_task_endpoint and api_remix.get_project_canvas_endpoint and api_remix.list_remix_assets_endpoint and api_remix.generate_asset_image_endpoint
+            assert transcript_config.public_transcript_settings and transcript_config.classify_model_id and transcript_media_prep.probe_media_streams and transcript_asr.test_asr_connection and transcript_asr.test_multimodal_audio_connection and transcript_analyzer.analyze_transcript and transcript_export.build_transcripts_workbook and transcript_pipeline.recover_interrupted_transcripts
+            assert remix_config.all_recipes and remix_config.list_available_voices and remix_config.MEDIAGEN_PROVIDER_PRESETS and remix_config.MediaGenChannel and remix_config.resolve_runtime_mediagen_channel and remix_config.serialize_public_mediagen_channel and remix_schema.RemixPatch and remix_probe.select_video_encoder and remix_probe.detect_ffmpeg_filters and remix_probe.ffmpeg_supports_filter and remix_overlay.render_frame_chrome_png and remix_overlay.render_subtitle_overlay_concat and remix_subtitle.export_spec_to_srt and remix_subtitle.build_subtitle_cue_items and remix_tts.enroll_custom_voice_sample and remix_tts.delete_cloud_custom_voice and remix_director.generate_spec_with_director and remix_replicate.generate_replication_plan and remix_toolkit.analyze_highlight_chapters and remix_pipeline.enqueue_render_job and remix_pipeline.transcribe_remix_project_audio
+            assert remix_mediagen.test_mediagen_channel and remix_mediagen.enqueue_mediagen_task and remix_mediagen.optimize_mediagen_prompt and remix_mediagen.build_default_canvas_graph_from_spec and remix_mediagen.sync_canvas_graph_to_spec and remix_mediagen.list_remix_assets and remix_mediagen.create_remix_asset and remix_mediagen.build_asset_portrait_prompt
+            assert remix_compilers.FFmpegVideoCompiler and remix_compilers.JianyingDraftCompiler and remix_compilers.CarouselCompiler and remix_compilers.MatrixVariantCompiler
+            assert agent_api.create_router and agent_media.clean_local_path_token and agent_media.register_preview_token and agent_media.resolve_preview_token and agent_media.resolve_user_attachments and agent_media.extract_media_paths_from_text and agent_workflows.ACTION_TOOL_SPECS and agent_workflows.preflight_plan and agent_workflows.apply_plan and agent_tools.list_media_transcripts and agent_tools.get_media_transcript and "list_media_transcripts" in agent_mcp_server.ALLOWED_TOOLS
+            assert websockets.asyncio.client and Controller and ShellServer and SHELL_ASSET_TYPES.get("app.css") and webview
+            assert httpx and socksio and Path(certifi.where()).is_file() and build_ssl_context().cert_store_stats().get("x509_ca", 0) > 0
+            assert yt_dlp and yt_dlp_ejs_solver.core() and yt_dlp_ejs_solver.lib()
+            assert render_brand_icon(32).size == (32, 32)
+            for web_asset in ("index.html", "app.js", "appearance.js", "appearance.css", "engine-settings.js", "workbench.js", "workbench.css", "agent.css"):
+                assert (WEB_DIR / web_asset).is_file(), web_asset
+            assert (channels_js / "finder_proxy_bridge.js").is_file()
+            assert (channels_js / "finder_native_protocol.js").is_file()
+            assert (channels_js / "finder_protocol_browser_bootstrap.js").is_file()
+            for name in ("desktop/web/app.js", "desktop/web/app.css", "desktop/web/index.html", "config.example.yaml", "LICENSE"):
                 assert (resources() / name).is_file(), name
             assert all(Path(path).is_file() for path in compute_driver_executable())
             assert Path(get_ffmpeg_exe()).is_file()
@@ -298,12 +453,12 @@ def verify_shared_runtimes():
                    check=True, timeout=15, **child_options())
     from app.platforms.xhs import creator_sign
     try:
-        assert creator_sign.available(), "Bundled Node signing runtime failed its offline self-test"
+        assert creator_sign.available(), "Bundled Node signing runtime check failed"
         assert creator_sign._ctx("xhs_rap.js").eval("1 + 1") == 2
         assert creator_sign._ctx("xhs_rap.js").eval("'中文运行环境'") == "中文运行环境"
     finally:
         creator_sign.close_signers()
-    with tempfile.TemporaryDirectory(prefix="creatorhub-media-smoke-") as directory:
+    with tempfile.TemporaryDirectory(prefix="creatorhub-media-check-") as directory:
         path = Path(directory) / "sample.mp4"
         subprocess.run([find_ffmpeg(), "-nostdin", "-y", "-f", "lavfi", "-i",
                         "color=c=blue:s=160x90:r=25:d=1", "-c:v", "libx264", str(path)],
@@ -378,10 +533,12 @@ class Launcher:
             self.session = uuid.uuid4().hex
             if self.closing:
                 return
-            log = self.home / "logs" / f"desktop-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self.events.put(("status", "正在启动；如缺少浏览器组件，将自动下载…"))
-            with log.open("w", encoding="utf-8") as output:
-                env = utf8_child_environment(CREATORHUB_DESKTOP_HOME=str(self.home))
+            with open_service_stdio_log(self.home) as output:
+                env = utf8_child_environment(
+                    CREATORHUB_DESKTOP_HOME=str(self.home),
+                    CREATORHUB_LOG_DIR=str(self.home / "logs"),
+                )
                 self.process = subprocess.Popen(child_command("--serve", "--session", self.session, "--parent-pid", str(os.getpid())),
                     cwd=self.home, env=env, stdout=output, stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -492,16 +649,26 @@ class Launcher:
     def diagnostics(self):
         from tkinter import filedialog, messagebox
         import platform
-        path = filedialog.asksaveasfilename(title="导出不含账号数据的诊断摘要", defaultextension=".json", initialfile="creatorhub-diagnostics.json")
+        from app.logging_setup import read_log_tail
+        path = filedialog.asksaveasfilename(title="导出脱敏诊断摘要", defaultextension=".json", initialfile="creatorhub-diagnostics.json")
         if path:
-            # Allowlist only: no raw logs, paths, config, tokens, accounts or DB.
-            data = {"app_version": version(), "os": platform.system(), "os_release": platform.release(),
-                    "python": platform.python_version(), "frozen": bool(getattr(sys, "frozen", False)),
-                    "service_running": bool(self.process and self.process.poll() is None),
-                    "exit_code": self.process.poll() if self.process else None}
+            logs_dir = self.home / "logs"
+            data = {
+                "app_version": version(),
+                "os": platform.system(),
+                "os_release": platform.release(),
+                "arch": platform.machine(),
+                "python": platform.python_version(),
+                "frozen": bool(getattr(sys, "frozen", False)),
+                "service_running": bool(self.process and self.process.poll() is None),
+                "exit_code": self.process.poll() if self.process else None,
+                "error_log_tail": read_log_tail(logs_dir / "error.log", max_lines=80, max_bytes=32768, for_export=True),
+                "app_log_tail": read_log_tail(logs_dir / "app.log", max_lines=80, max_bytes=32768, for_export=True),
+                "stdio_log_tail": read_log_tail(logs_dir / "service-stdio.log", max_lines=60, max_bytes=24576, for_export=True),
+            }
             try:
                 Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                messagebox.showinfo("已导出", "摘要不包含配置、账号、日志或本机目录。")
+                messagebox.showinfo("已导出", "脱敏诊断摘要已保存（已自动剔除账号凭据、密钥与本机路径）。")
             except OSError as exc:
                 messagebox.showerror("保存失败", str(exc))
 
@@ -540,20 +707,13 @@ def main() -> int:
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--session", default="")
     parser.add_argument("--parent-pid", type=int, default=0)
-    parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--update-health-check", action="store_true")
-    parser.add_argument("--shell-smoke-test", action="store_true")
     parser.add_argument("--skip-browser-install", action="store_true")
     parser.add_argument("--legacy-ui", action="store_true", help="Use the legacy emergency window")
     parser.add_argument("--no-autostart", action="store_true")
     args = parser.parse_args()
     if args.update_health_check:
         return update_health_check()
-    if args.shell_smoke_test:
-        from desktop.webview_smoke import smoke
-        return smoke()
-    if args.smoke_test:
-        return smoke_test()
     home = user_directory()
     prepare_home(home)
     if os.name == "nt" and getattr(sys, "frozen", False) and recover_interrupted_update(home):

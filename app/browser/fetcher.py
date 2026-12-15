@@ -1,21 +1,30 @@
-"""用真实浏览器打开用户主页,拦截抖音自己发的 post 接口响应,
-直接拿到 aweme_list —— 绕过自算 a_bogus。
-对应原项目 engine.ContentChecker + NativeClient 的抓取角色。
+"""用真实浏览器打开用户主页，拦截页面同域作品列表接口响应并提取 `aweme_list`。
 
 优化:屏蔽图片/视频/字体资源(只取数据,省带宽提速)、无新增即提前停止下滑。
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
+
+_log = logging.getLogger("creatorhub.browser.douyin")
 import time
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from .douyin_auth import douyin_login_prompt_visible
+from .human_interaction import (
+    DEFAULT_HUMAN_ENGINE,
+    human_click_first,
+    human_fill_first,
+    human_scroll,
+    human_wait,
+)
 from .identity import Identity
 from .manager import BrowserManager
-from .douyin_auth import douyin_login_prompt_visible
 from ..platforms.douyin.auth import parse_self_profile_response
+from ..platforms.douyin.detail import extract_aweme_detail
 from ..platforms.douyin.extract import danmaku_key
 
 POST_API = "aweme/v1/web/aweme/post"
@@ -35,21 +44,59 @@ _LOGIN_COOKIES = {"sessionid", "sessionid_ss", "sid_tt"}
 # 重发时必须去掉的一次性签名/风控参数,让抖音的 fetch 拦截器重新签
 _SIGN_PARAMS = ("a_bogus", "X-Bogus", "x-bogus", "msToken", "_signature", "verifyFp")
 
-# 抖音主页不一定由 window 承担滚动。选出页面里滚动范围最大的容器并拉到底，
-# 再配合 mouse.wheel 触发 React 的滚动/分页监听。
-_SCROLL_PROFILE_JS = """() => {
-  const roots = [document.scrollingElement, document.documentElement, document.body];
+# 抖音主页不一定由 window 承担滚动。只读定位主内容区最大可滚动容器包围盒，
+# 避免误把鼠标移进窄侧栏/浮层；随后触发多帧阻尼惯性滚轮滚动（严禁 scrollTo/scrollTop 瞬移）。
+_FIND_PROFILE_SCROLL_BOX_JS = """() => {
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const docEl = document.scrollingElement || document.documentElement;
+  const docRange = docEl ? Math.max(0, (docEl.scrollHeight || 0) - (docEl.clientHeight || vh)) : 0;
   const nodes = [...document.querySelectorAll('main,section,div')];
   let best = null;
   let bestRange = 0;
-  for (const el of [...roots, ...nodes]) {
+  const minW = Math.max(360, vw * 0.4);
+  for (const el of nodes) {
     if (!el) continue;
+    const s = getComputedStyle(el);
+    if (s.overflowY !== 'auto' && s.overflowY !== 'scroll' && s.overflowY !== 'overlay') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < minW || r.height < 240) continue;
     const range = (el.scrollHeight || 0) - (el.clientHeight || 0);
-    if (range > bestRange) { best = el; bestRange = range; }
+    if (range > 40 && range > bestRange) { best = r; bestRange = range; }
   }
-  window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
-  if (best) best.scrollTop = best.scrollHeight;
-  return { range: bestRange, top: best ? best.scrollTop : window.scrollY };
+  if (best && bestRange >= docRange) {
+    return { x: best.x, y: best.y, width: best.width, height: best.height };
+  }
+  return { x: vw * 0.25, y: vh * 0.2, width: vw * 0.55, height: vh * 0.6 };
+}"""
+
+_FIND_SEARCH_SCROLL_BOX_JS = """() => {
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const docEl = document.scrollingElement || document.documentElement;
+  const docRange = docEl ? Math.max(0, (docEl.scrollHeight || 0) - (docEl.clientHeight || vh)) : 0;
+  const nodes = [...document.querySelectorAll('main,section,div')];
+  let best = null;
+  let bestRange = 0;
+  const minW = Math.max(360, vw * 0.4);
+  for (const el of nodes) {
+    if (!el) continue;
+    const s = getComputedStyle(el);
+    if (s.overflowY !== 'auto' && s.overflowY !== 'scroll' && s.overflowY !== 'overlay') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < minW || r.height < 240) continue;
+    const range = (el.scrollHeight || 0) - (el.clientHeight || 0);
+    if (range > 40 && range > bestRange) { best = r; bestRange = range; }
+  }
+  if (best && bestRange >= docRange) {
+    return { x: best.x, y: best.y, width: best.width, height: best.height };
+  }
+  return { x: vw * 0.25, y: vh * 0.2, width: vw * 0.55, height: vh * 0.6 };
+}"""
+
+_SEARCH_BOTTOM_PROBE_JS = """() => {
+  const txt = (document.body && document.body.innerText ? document.body.innerText : '').slice(-1500);
+  return /暂时没有更多了|没有更多了|已经到底了/.test(txt);
 }"""
 
 _DOUYIN_SEARCH_INPUTS = (
@@ -60,6 +107,24 @@ _DOUYIN_SEARCH_INPUTS = (
 )
 
 
+async def _douyin_scroll_box(
+    page,
+    finder_js: str = "",
+    *,
+    distance: int | None = None,
+    direction: int = 1,
+) -> None:
+    if finder_js:
+        try:
+            box = await page.evaluate(finder_js)
+            if isinstance(box, dict) and box.get("width") and box.get("height"):
+                tx, ty = DEFAULT_HUMAN_ENGINE.sample_box_point(box)
+                await DEFAULT_HUMAN_ENGINE.move_mouse(page, tx, ty)
+        except Exception:
+            pass
+    await human_scroll(page, distance=distance, direction=direction, settle=False)
+
+
 async def _submit_douyin_search(page, keyword: str) -> bool:
     """只操作站内搜索框；不拼装、重放或主动调用抖音搜索接口。"""
     for selector in _DOUYIN_SEARCH_INPUTS:
@@ -67,8 +132,8 @@ async def _submit_douyin_search(page, keyword: str) -> bool:
             field = page.locator(selector).first
             if not await field.count() or not await field.is_visible(timeout=600):
                 continue
-            await field.click(timeout=2000)
-            await field.fill(keyword, timeout=3000)
+            await DEFAULT_HUMAN_ENGINE.type_text(field, keyword, page=page, timeout=3000)
+            await human_wait(page, 180)
             await field.press("Enter", timeout=3000)
             return True
         except Exception:
@@ -184,8 +249,8 @@ def douyin_search_empty_error(page_title: str, page_text: str,
     if any(token in diagnostic for token in (
             "验证码", "安全验证", "访问频繁", "环境异常",
             "captcha", "verify")):
-        return ("抖音触发验证码/安全验证；请在账号页点击“打开浏览器”，"
-                "完成验证并关窗保存登录态后再续跑")
+        return ("抖音触发验证码/安全验证；请在账号页点击“打开浏览器”完成验证并关窗保存登录态，"
+                "再到「风控中心」点击“解除”后即可恢复续跑")
     if api_seen:
         return "抖音搜索接口有响应，但没有可解析的作品（关键词可能无结果或接口结构已变化）"
     return "抖音搜索页没有发出作品搜索接口（页面可能未完整加载或平台页面已变化）"
@@ -279,11 +344,21 @@ async def fetch_videos(mgr: BrowserManager, identity: Identity, sec_uid: str,
     post_pages: List[List[dict]] = []  # 保留每页边界，不能拿混合后的 collected 判断停止
     api_seen = []         # 该页发出的抖音 API(post_hits 为空时,靠它看页面到底在请求什么)
     pagination_stalled = False
+    last_has_more: Optional[bool] = None
+
+    def _parse_has_more(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.strip().lower() not in {"", "0", "false", "none", "null"}
+        return bool(value)
 
     page = await mgr.new_page(identity, block_media)
 
     async def on_response(resp):
-        nonlocal author
+        nonlocal author, last_has_more
         url = resp.url
         if ("douyin.com" in url and ("/aweme/v1/web/" in url or "/web/api/" in url)
                 and len(api_seen) < 40):
@@ -296,6 +371,8 @@ async def fetch_videos(mgr: BrowserManager, identity: Identity, sec_uid: str,
                 post_hits.append(f"{resp.status} body_read_failed={e!r}")
                 return
             lst = data.get("aweme_list")
+            if "has_more" in data:
+                last_has_more = _parse_has_more(data.get("has_more"))
             post_hits.append(f"{resp.status} status_code={data.get('status_code')} "
                              f"aweme_list={len(lst) if isinstance(lst, list) else lst!r} "
                              f"has_more={data.get('has_more')} max_cursor={data.get('max_cursor')} "
@@ -326,18 +403,29 @@ async def fetch_videos(mgr: BrowserManager, identity: Identity, sec_uid: str,
             await page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         stagnant = 0
-        min_scrolls = max(1, min(min_scrolls, max_scrolls))
-        for scroll_index in range(max_scrolls):
+        scroll_limit = max(1, min(100, int(max_scrolls or 1)))
+        min_scrolls = max(1, min(min_scrolls, scroll_limit))
+        for scroll_index in range(scroll_limit):
             before = len(collected)
             pages_before = len(post_pages)
-            try:
-                await page.evaluate(_SCROLL_PROFILE_JS)
-            except Exception:
-                pass
-            await page.mouse.wheel(0, 4000)
-            await page.wait_for_timeout(settle_ms)
+            # 抖音主页每页 18~20 条作品渲染总高约 1500~2600px，单次小幅滚轮难以触底触发下一页；
+            # 每轮执行多段拟人阻尼滚轮脉冲，一旦拦截到新分页响应即停手等待。
+            for stroke in range(5):
+                stroke_distance = int(DEFAULT_HUMAN_ENGINE.rng.randint(900, 1450))
+                await _douyin_scroll_box(
+                    page,
+                    _FIND_PROFILE_SCROLL_BOX_JS if stroke == 0 else "",
+                    distance=stroke_distance,
+                )
+                await human_wait(page, 320)
+                if len(post_pages) > pages_before or len(collected) > before:
+                    break
+            await human_wait(
+                page,
+                min(settle_ms, 700) if len(post_pages) > pages_before else settle_ms,
+            )
             fresh_pages = post_pages[pages_before:]
             boundary = any(_page_reaches_boundary(p, known_ids, stop_before)
                            for p in fresh_pages)
@@ -345,12 +433,37 @@ async def fetch_videos(mgr: BrowserManager, identity: Identity, sec_uid: str,
             if scroll_index + 1 >= min_scrolls and boundary:
                 break
             if len(collected) == before:               # 本次下滑无新增
+                if collected and last_has_more is False:
+                    break
+                if (collected and len(post_pages) == pages_before
+                        and last_has_more is not True):
+                    try:
+                        if await page.evaluate(_SEARCH_BOTTOM_PROBE_JS):
+                            break
+                    except Exception:
+                        pass
+                # 服务端明确返回 has_more=1 但本次未触发新请求时，轻回拉再下滑以重触发触底哨兵
+                if collected and last_has_more is True and stagnant < 3:
+                    await _douyin_scroll_box(page, "", distance=320, direction=-1)
+                    await human_wait(page, 280)
+                    await _douyin_scroll_box(
+                        page,
+                        _FIND_PROFILE_SCROLL_BOX_JS,
+                        distance=int(DEFAULT_HUMAN_ENGINE.rng.randint(1050, 1500)),
+                    )
+                    await human_wait(page, settle_ms)
+                    if len(collected) > before:
+                        stagnant = 0
+                        continue
                 # 一条都没抓到时别提前退:那是「还没开始」,不是「已经到底」。
                 # 首屏 XHR 可能比 networkidle 更晚,滚满 max_scrolls 再放弃。
                 stagnant += 1
+                stagnant_limit = 4 if last_has_more is True else 3
                 if (collected and scroll_index + 1 >= min_scrolls
-                        and stagnant >= 3):             # 连续三次无响应才判定到底
-                    pagination_stalled = bool(post_pages and len(post_pages) == 1)
+                        and stagnant >= stagnant_limit):
+                    pagination_stalled = bool(
+                        post_pages and (len(post_pages) == 1 or last_has_more is True)
+                    )
                     break
             else:
                 stagnant = 0
@@ -372,13 +485,16 @@ async def fetch_videos(mgr: BrowserManager, identity: Identity, sec_uid: str,
             pass
 
     if not collected:
-        # 「aweme/post 没发出来」和「发了但 aweme_list 空/读不到」是两回事,原来一律报同一句话
-        print(f"[works] 未拿到作品; sec_uid={sec_uid[:24]}… final_url={final_url}; "
-              f"post_hits({len(post_hits)})={post_hits[:5]}; dom={dom}")
-        print(f"[works] api_seen({len(api_seen)})={api_seen[:30]}")
+        _log.warning(
+            "抖音主页未拦截到作品: sec_uid=%s… final_url=%s post_hits=%d",
+            sec_uid[:20], final_url, len(post_hits),
+        )
+        _log.debug("抖音主页作品诊断: dom=%s api_seen(%d)=%s", dom, len(api_seen), api_seen[:30])
     elif pagination_stalled:
-        print(f"[works] 主页分页未触发; sec_uid={sec_uid[:24]}… "
-              f"collected={len(collected)} post_hits={post_hits[:3]}")
+        _log.info(
+            "抖音主页分页提前停滞: sec_uid=%s… collected=%d pages=%d has_more=%s post_hits=%s",
+            sec_uid[:20], len(collected), len(post_pages), last_has_more, post_hits[-3:],
+        )
     new_items = [it for aid, it in collected.items() if aid not in known_ids]
     return new_items, author, error
 
@@ -397,11 +513,14 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
                                context=None) -> Tuple[List[dict], str]:
     """打开抖音视频搜索页，拦截站内搜索响应并返回作品原始对象。"""
     collected: Dict[str, dict] = {}
+    seen_raw_ids: Set[str] = set()
     api_seen: List[str] = []
     error = ""
     verification_active = False
     verification_seen = False
     search_candidates_seen = 0
+    search_api_responses = 0
+    last_has_more: Optional[bool] = None
     search_sort = search_sort if search_sort in _SEARCH_SORT_CODES else "general"
     publish_time = publish_time if publish_time in _SEARCH_TIME_CODES else "all"
     content_type = content_type if content_type in {"all", "video", "images"} else "all"
@@ -417,55 +536,89 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
 
     def collect_payload(payload) -> int:
         nonlocal search_candidates_seen
-        before = len(collected)
+        raw_before = len(seen_raw_ids)
         for raw in extract_search_awemes(payload):
             search_candidates_seen += 1
             aid = str(raw.get("aweme_id") or "")
-            if aid and _douyin_search_item_matches(
+            if not aid:
+                continue
+            seen_raw_ids.add(aid)
+            if _douyin_search_item_matches(
                     raw, content_type=content_type, publish_time=publish_time,
                     min_likes=min_likes, min_comments=min_comments):
                 collected.setdefault(aid, raw)
-        return len(collected) - before
+        return len(seen_raw_ids) - raw_before
+
+    def _flag(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.strip().lower() not in {"", "0", "false", "none", "null"}
+        return bool(value)
 
     async def on_response(resp):
-        nonlocal verification_active, verification_seen
+        nonlocal verification_active, verification_seen, search_api_responses, last_has_more
         url = resp.url
         # 保留已知接口，同时接受路径中含 search 的新版本网页接口，避免平台只改
         # 路径就被误报成“没有发出搜索接口”。
-        is_search_api = any(marker in url for marker in SEARCH_API_MARKERS)
-        is_search_api = is_search_api or (
+        is_feed_marker = any(marker in url for marker in SEARCH_API_MARKERS)
+        is_search_api = is_feed_marker or (
             "/aweme/v1/web/" in url and "search" in urlsplit(url).path.casefold())
         if not is_search_api:
             return
         if len(api_seen) < 40:
             api_seen.append(f"{resp.status} {url.split('?')[0]}")
         try:
-            payloads = [await resp.json()]
+            parsed_json = await resp.json()
+            payloads = [parsed_json] if isinstance(parsed_json, dict) else []
         except Exception:
             try:
                 payloads = decode_douyin_search_payloads(await resp.body())
             except Exception:
                 return
+        raw_added_in_resp = 0
+        has_feed_container = False
+        response_has_more_flag: Optional[bool] = None
         for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
             if _douyin_search_needs_verification(payload):
                 verification_active = True
                 verification_seen = True
                 continue
-            if collect_payload(payload):
+            added = collect_payload(payload)
+            if added:
+                raw_added_in_resp += added
                 verification_active = False
+            if (added or isinstance(payload.get("data"), list)
+                    or isinstance(payload.get("aweme_list"), list)):
+                has_feed_container = True
+            if (is_feed_marker or has_feed_container) and (
+                    "has_more" in payload or "has_more_item" in payload):
+                flag = _flag(payload.get("has_more")) or _flag(payload.get("has_more_item"))
+                response_has_more_flag = (
+                    flag if response_has_more_flag is None else (response_has_more_flag or flag)
+                )
+        if payloads and (is_feed_marker or raw_added_in_resp > 0):
+            search_api_responses += 1
+        if (is_feed_marker or has_feed_container) and response_has_more_flag is not None:
+            last_has_more = response_has_more_flag
 
     async def wait_for_verification() -> bool:
         """Bring the browser forward and wait for manual verification."""
         if not verification_active:
             return True
+        raw_at_start = len(seen_raw_ids)
         try:
             await page.bring_to_front()
         except Exception:
             pass
         rounds = max(1, min(600, int(captcha_wait_seconds)))
         for _ in range(rounds):
-            await page.wait_for_timeout(1000)
-            if collected or not verification_active:
+            await human_wait(page, 1000)
+            if len(seen_raw_ids) > raw_at_start or not verification_active:
                 return True
         return False
 
@@ -486,7 +639,7 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
             await page.wait_for_load_state("networkidle", timeout=12000)
         except Exception:
             pass
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
 
         challenge_error = ""
         if verification_active and not await wait_for_verification():
@@ -496,14 +649,14 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
 
         # 某些 AB 页面进入 URL 后不会自动提交首屏搜索。此时只操作一次页面搜索框，
         # 由抖音页面生成参数和签名；不再使用 context.request/page.fetch 兜底。
-        if not collected and not challenge_error:
+        if not seen_raw_ids and not challenge_error:
             submitted = await _submit_douyin_search(page, keyword)
             if submitted:
                 try:
                     await page.wait_for_load_state("domcontentloaded", timeout=8000)
                 except Exception:
                     pass
-                await page.wait_for_timeout(max(settle_ms, 2200))
+                await human_wait(page, max(settle_ms, 2200))
                 if verification_active and not await wait_for_verification():
                     challenge_error = (
                         "抖音要求完成滑块验证；本次任务已停止后续请求，"
@@ -513,21 +666,39 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
         for _ in range(0 if challenge_error else max(1, min(max_scrolls, 40))):
             if len(collected) >= max_results:
                 break
-            before = len(collected)
-            try:
-                await page.evaluate(_SCROLL_PROFILE_JS)
-            except Exception:
-                pass
-            await page.mouse.wheel(0, 4200)
-            await page.wait_for_timeout(settle_ms)
+            raw_before = len(seen_raw_ids)
+            resp_before = search_api_responses
+            # 搜索结果每页卡片总高度通常在 2000~4500px 以上，单次小幅滚轮不足以触底
+            # 触发下一页接口；每轮执行多段拟人阻尼滚轮脉冲，一旦拦截到新搜索响应即停手等待。
+            for stroke in range(4):
+                stroke_distance = int(DEFAULT_HUMAN_ENGINE.rng.randint(850, 1350))
+                await _douyin_scroll_box(
+                    page,
+                    _FIND_SEARCH_SCROLL_BOX_JS if stroke == 0 else "",
+                    distance=stroke_distance,
+                )
+                await human_wait(page, 320)
+                if (search_api_responses > resp_before
+                        or len(collected) >= max_results
+                        or verification_active):
+                    break
+            await human_wait(page, settle_ms)
             if verification_active and not await wait_for_verification():
                 challenge_error = (
                     "抖音要求完成滑块验证；本次任务已停止后续请求，"
                     "请完成验证并等待冷却后再续跑")
                 break
-            if len(collected) == before:
+            if len(seen_raw_ids) == raw_before:
                 stagnant += 1
-                if collected and stagnant >= stagnant_limit:
+                if seen_raw_ids and last_has_more is False:
+                    break
+                if seen_raw_ids and search_api_responses == resp_before:
+                    try:
+                        if await page.evaluate(_SEARCH_BOTTOM_PROBE_JS):
+                            break
+                    except Exception:
+                        pass
+                if seen_raw_ids and stagnant >= stagnant_limit:
                     break
             else:
                 stagnant = 0
@@ -549,6 +720,8 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
                 "请完成验证并等待冷却后再续跑"
                 if verification_seen else "") or douyin_search_empty_error(
                 page_title, page_text, final_url, api_seen)
+        elif challenge_error:
+            error = challenge_error
     except Exception as exc:
         error = douyin_search_exception_error(exc)
     finally:
@@ -559,48 +732,133 @@ async def fetch_douyin_search(mgr: BrowserManager, identity: Identity, keyword: 
             pass
 
     if not collected:
-        print(f"[dy_search] keyword={keyword!r} final_url={final_url!r} "
-              f"title={page_title!r} api_seen({len(api_seen)})={api_seen[:10]}")
+        _log.warning(
+            "抖音页面搜索无结果: final_url=%r title=%r api_seen=%d raw_unique=%d",
+            final_url, page_title, len(api_seen), len(seen_raw_ids),
+        )
+        _log.debug("抖音页面搜索 api_seen=%s", api_seen[:10])
+    else:
+        _log.info(
+            "抖音页面搜索完成: keyword=%r api_responses=%d raw_unique=%d matched=%d",
+            keyword, search_api_responses, len(seen_raw_ids), min(len(collected), max_results),
+        )
     return _sort_douyin_search_items(list(collected.values()), search_sort)[:max_results], error
 
 
-# 滚动评论区的可滚动容器(而不是整页),驱动抖音自己的分页请求
-_SCROLL_COMMENTS = """
+# 只读定位评论区的可滚动容器包围盒，配合拟人惯性滚轮滚动驱动分页请求
+_FIND_COMMENT_SCROLL_BOX_JS = """
 () => {
   const item = document.querySelector('[data-e2e="comment-item"]')
             || document.querySelector('[data-e2e="comment-list"]');
-  if (!item) { window.scrollBy(0, 3000); return false; }
+  if (!item) return null;
   let el = item;
   while (el && el !== document.body) {
     const oy = getComputedStyle(el).overflowY;
-    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 20) {
-      el.scrollTop = el.scrollHeight;
-      return true;
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 20) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 80 && r.height > 80) {
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
     }
     el = el.parentElement;
   }
-  window.scrollBy(0, 3000);
-  return false;
+  return null;
 }
 """
+
+
+# 只读提取抖音作品详情页内嵌状态与 DOM 标题/作者兜底（不发任何额外网络请求）
+_VIDEO_META_SNAPSHOT_JS = """(awemeId) => {
+  const roots = [window._ROUTER_DATA, window.__INITIAL_STATE__];
+  const render = document.getElementById('RENDER_DATA');
+  if (render && render.textContent) {
+    try { roots.push(JSON.parse(render.textContent)); }
+    catch (_) { try { roots.push(JSON.parse(decodeURIComponent(render.textContent))); } catch (_) {} }
+  }
+  const seen = new WeakSet();
+  let count = 0;
+  const visit = (value, depth = 0) => {
+    if (!value || typeof value !== 'object' || depth > 12 || count++ > 5000 || seen.has(value)) return null;
+    seen.add(value);
+    if (String(value.aweme_id || '') === awemeId && (value.video || value.images || value.desc || value.author)) {
+      return value;
+    }
+    for (const child of Object.values(value).slice(0, 200)) {
+      const found = visit(child, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  const title = (document.title || '').trim();
+  const bodyText = (document.body?.innerText || '').slice(0, 8000);
+  const verification = /验证码中间页|安全验证|人机验证/.test(title)
+    || /请完成安全验证|拖动滑块|访问过于频繁|完成验证后继续/.test(bodyText);
+  const item = visit(roots);
+  const pickText = (sels) => {
+    for (const sel of sels) {
+      const el = document.querySelector(sel);
+      const t = (el?.textContent || '').trim();
+      if (t) return t;
+    }
+    return '';
+  };
+  const pickMeta = (sels) => {
+    for (const sel of sels) {
+      const el = document.querySelector(sel);
+      const c = (el?.getAttribute('content') || '').trim();
+      if (c) return c;
+    }
+    return '';
+  };
+  const pickImg = (sels) => {
+    for (const sel of sels) {
+      const el = document.querySelector(sel);
+      const src = (el?.getAttribute('src') || el?.getAttribute('data-src') || '').trim();
+      if (src && /^https?:\\/\\//i.test(src)) return src;
+    }
+    return '';
+  };
+  const domDesc = pickText(['[data-e2e="video-desc"]', '[data-e2e="detail-video-info"] h1', 'h1'])
+    || pickMeta(['meta[property="og:title"]', 'meta[name="description"]']);
+  const domAuthor = pickText([
+    '[data-e2e="feed-video-nickname"]',
+    '[data-e2e="user-info"] [data-e2e*="name"]',
+    '[data-e2e="detail-video-info"] a[href*="/user/"]',
+  ]);
+  const domAvatar = pickImg([
+    '[data-e2e="user-info"] img',
+    '[data-e2e="feed-video-avatar"] img',
+    'a[href*="/user/"] img[src*="douyinpic.com"]',
+  ]);
+  return {
+    item,
+    verification,
+    dom: { title, desc: domDesc, author_name: domAuthor, avatar: domAvatar },
+  };
+}"""
 
 
 async def fetch_comments(mgr: BrowserManager, identity: Identity, aweme_id: str,
                          known_cids: Set[str], max_scrolls: int = 6,
                          settle_ms: int = 1600, block_media: bool = True,
                          context=None,
+                         meta_out: Optional[dict] = None,
                          ) -> Tuple[List[dict], str]:
     """打开作品详情页,滚动评论容器翻页,拦截评论列表接口收集评论原始 JSON。
     返回 (新评论原始列表, error)。注意:抖音评论默认按热度排序,非严格时间序,
     只能尽量翻页扫到前若干页的新评论。
+    当传入 meta_out 字典时，顺带捕获同页作品详情或 DOM 标题/作者/头像信息。
     """
     collected: Dict[str, dict] = {}
+    detail_item: Optional[dict] = None
     error = ""
     page = (await context.new_page() if context is not None
             else await mgr.new_page(identity, block_media))
 
     async def on_response(resp):
-        if COMMENT_API in resp.url:
+        nonlocal detail_item
+        url = resp.url or ""
+        if COMMENT_API in url:
             try:
                 data = await resp.json()
             except Exception:
@@ -609,34 +867,85 @@ async def fetch_comments(mgr: BrowserManager, identity: Identity, aweme_id: str,
                 cid = str(c.get("cid") or "")
                 if cid:
                     collected[cid] = c
+            return
+        if meta_out is not None and detail_item is None:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower()
+            if not any(host == b or host.endswith("." + b) for b in ("douyin.com", "iesdouyin.com")):
+                return
+            path = parsed.path.rstrip("/")
+            if path not in {
+                "/aweme/v1/web/aweme/detail",
+                "/aweme/v1/web/aweme/post",
+                "/aweme/v1/web/aweme/feed",
+                "/aweme/v1/web/feed",
+            }:
+                return
+            if path == "/aweme/v1/web/aweme/detail":
+                params = dict(parse_qsl(parsed.query))
+                if params.get("aweme_id") not in (None, aweme_id):
+                    return
+            try:
+                if resp.status != 200:
+                    return
+                data = await resp.json()
+            except Exception:
+                return
+            found = extract_aweme_detail(data, aweme_id)
+            if found:
+                detail_item = found
+
+    async def _capture_page_meta():
+        nonlocal detail_item
+        if meta_out is None or detail_item is not None:
+            return
+        try:
+            snap = await page.evaluate(_VIDEO_META_SNAPSHOT_JS, aweme_id)
+        except Exception:
+            return
+        if not isinstance(snap, dict) or snap.get("verification"):
+            return
+        found = extract_aweme_detail(snap.get("item"), aweme_id)
+        if not found and isinstance(snap.get("item"), dict) and str(snap["item"].get("aweme_id") or "") == str(aweme_id):
+            found = snap["item"]
+        if found:
+            detail_item = found
+        dom = snap.get("dom")
+        if isinstance(dom, dict) and any(str(v or "").strip() for v in dom.values()):
+            meta_out["dom_meta"] = dom
 
     page.on("response", on_response)
     try:
         await page.goto(f"https://www.douyin.com/video/{aweme_id}",
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
+        await _capture_page_meta()
         stagnant = 0
         for _ in range(max_scrolls):
             before = len(collected)
-            try:
-                await page.evaluate(_SCROLL_COMMENTS)
-            except Exception:
-                pass
-            await page.wait_for_timeout(settle_ms)
+            await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)
+            await human_wait(page, settle_ms)
             if len(collected) == before:        # 本次没翻出新评论
                 stagnant += 1
                 if stagnant >= 2:               # 连续两次到底,停
                     break
             else:
                 stagnant = 0
+        await _capture_page_meta()
     except Exception as e:
         error = f"打开作品页失败: {e!r}"
     finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
         try:
             await page.close()
         except Exception:
             pass
 
+    if meta_out is not None and detail_item is not None:
+        meta_out["detail"] = detail_item
     if not collected and not error:
         error = "未拦截到评论(可能未登录/评论区未加载/作品无评论)"
     new = [c for cid, c in collected.items() if cid not in known_cids]
@@ -678,7 +987,6 @@ def _dig_danmaku_list(data, depth: int = 0) -> list:
 _PROBE_DANMAKU_JS = """async (options) => {
   const video = document.querySelector('video');
   if (!video) {
-    window.scrollBy(0, 800);
     return { ok: false, duration: 0 };
   }
   const cfg = (options && typeof options === 'object') ? options : {};
@@ -771,21 +1079,23 @@ async def fetch_danmaku(mgr: BrowserManager, identity: Identity, aweme_id: str,
     try:
         await page.goto(f"https://www.douyin.com/video/{aweme_id}",
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         stagnant = 0
         attempts = max(1, min(max_rounds, 2 if step_seconds > 0 else 8))
         for _ in range(attempts):
             before = len(collected)
             try:
-                await page.evaluate(_PROBE_DANMAKU_JS, {
+                probe_res = await page.evaluate(_PROBE_DANMAKU_JS, {
                     "duration": duration, "start_ms": max(0, start_ms),
                     "end_ms": max(0, end_ms),
                     "step_seconds": max(0.25, float(step_seconds or 1)),
                     "max_points": max(1, int(max_points or 120)),
                 })
+                if isinstance(probe_res, dict) and not probe_res.get("ok"):
+                    await human_scroll(page, distance=560, settle=False)
             except Exception:
                 pass
-            await page.wait_for_timeout(settle_ms)
+            await human_wait(page, settle_ms)
             if len(collected) == before:
                 stagnant += 1
                 if stagnant >= 2:
@@ -858,18 +1168,15 @@ async def fetch_creator_danmaku(mgr: BrowserManager, identity: Identity,
     page.on("response", on_response)
     try:
         await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         if "/login" in page.url or "passport" in page.url:
             error = "创作者登录态已失效,请重新创作者登录"
         else:
             stagnant = 0
             for _ in range(max(1, min(max_scrolls, 20))):
                 before = len(collected)
-                try:
-                    await page.evaluate("() => window.scrollBy(0, document.body.scrollHeight)")
-                except Exception:
-                    pass
-                await page.wait_for_timeout(settle_ms)
+                await _douyin_scroll_box(page, _FIND_PROFILE_SCROLL_BOX_JS)
+                await human_wait(page, settle_ms)
                 if len(collected) == before:
                     stagnant += 1
                     if stagnant >= 2:
@@ -886,7 +1193,7 @@ async def fetch_creator_danmaku(mgr: BrowserManager, identity: Identity,
                 with open(capture_path, "w", encoding="utf-8") as f:
                     json.dump(captured_requests, f, ensure_ascii=False, indent=2)
             except Exception as exc:
-                print(f"[creator-danmaku] capture dump failed: {exc!r}")
+                _log.debug("创作中心弹幕抓包落盘失败: %r", exc)
         try:
             await page.close()
         except Exception:
@@ -976,13 +1283,13 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
     try:
         await page.goto(f"https://www.douyin.com/video/{aweme_id}",
                         wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         if "passport" in page.url or "/login" in page.url:
             return False, "logged_out:账号未登录,无法发评论"
 
         # 评论区懒加载:显式等输入框出现(全是 CSS 选择器,可合并等待),并轻滚一下触发渲染
         try:
-            await page.evaluate("() => window.scrollBy(0, 600)")
+            await human_scroll(page, distance=520, settle=False)
             await page.wait_for_selector(",".join(_COMMENT_INPUT), timeout=8000,
                                          state="attached")
         except Exception:
@@ -992,13 +1299,13 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
         # 回复模式:先在评论区找到目标评论,点它的「回复」打开内联框
         if reply_to_text:
             try:
-                await page.evaluate(_SCROLL_COMMENTS)
-                await page.wait_for_timeout(1200)
+                await _douyin_scroll_box(page, _FIND_COMMENT_SCROLL_BOX_JS)
+                await human_wait(page, 1200)
                 item = page.locator('[data-e2e="comment-item"]', has_text=reply_to_text[:20]).first
                 if await item.count():
                     rbtn = item.get_by_text("回复", exact=False).first
-                    await rbtn.click(timeout=4000)
-                    await page.wait_for_timeout(800)
+                    await DEFAULT_HUMAN_ENGINE.click_locator(rbtn, page=page, timeout=4000)
+                    await human_wait(page, 800)
                     editor = page.locator('[contenteditable="true"]').last
             except Exception:
                 editor = None  # 回退到顶层评论框
@@ -1020,14 +1327,12 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
                 diag = await page.evaluate(_DIAG_INPUTS)
             except Exception:
                 pass
-            print(f"[comment_post] 未找到输入框 aweme={aweme_id} diag={diag}")
+            _log.warning("抖音发评论未找到输入框: aweme=%s diag=%s", aweme_id, diag[:240])
             return False, ("未找到评论输入框(评论区可能未加载/被关闭/页面改版)。"
                            f"页面诊断: {diag[:300]}")
 
-        await editor.click(timeout=timeout_ms)
-        await page.wait_for_timeout(300)
-        await page.keyboard.type(content, delay=40)   # 逐字输入,更像真人
-        await page.wait_for_timeout(600)
+        await DEFAULT_HUMAN_ENGINE.type_text(editor, content, page=page, timeout=timeout_ms)
+        await human_wait(page, 500)
 
         # 优先点发送按钮;找不到则回车提交
         sent = False
@@ -1035,7 +1340,7 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
             try:
                 btn = page.locator(sel).first
                 if await btn.count() and await btn.is_enabled():
-                    await btn.click(timeout=3000)
+                    await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=3000)
                     sent = True
                     break
             except Exception:
@@ -1053,7 +1358,7 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
         for _ in range(27):
             if pub["seen"]:
                 break
-            await page.wait_for_timeout(300)
+            await human_wait(page, 300)
 
         if pub["seen"]:
             if pub["ok"]:
@@ -1074,9 +1379,7 @@ async def post_comment_browser(mgr: BrowserManager, identity: Identity, aweme_id
         return False, f"发评论异常: {e!r}"
     finally:
         try:
-            if ctx is not None:
-                await ctx.close()   # 有头:关 context 即落盘 Cookie
-            else:
+            if page is not None and not page.is_closed():
                 await page.close()
         except Exception:
             pass
@@ -1204,7 +1507,7 @@ async def _refetch_in_page(page, full_url: str) -> Optional[dict]:
               } catch (e) { return null; }
             }""", path)
     except Exception as e:
-        print(f"[self_profile] refetch failed: {e!r}")
+        _log.debug("抖音本人资料页内重拉失败: %r", e)
         return None
 
 
@@ -1305,7 +1608,7 @@ async def fetch_self_profile(mgr: BrowserManager, identity: Identity,
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             # 等 hydrate/XHR；wait_for_response 若在 goto 后调用会漏掉已经返回的响应，
             # 因此统一由上面的 response handler 收集。
-            await page.wait_for_timeout(min(max(timeout_ms // 4, 1800), 4000))
+            await human_wait(page, min(max(timeout_ms // 4, 1800), 4000))
             final_url = page.url
             has_login_btn = await douyin_login_prompt_visible(page)
             if has_login_btn is True or self_profile_error == "logged_out":
@@ -1332,7 +1635,7 @@ async def fetch_self_profile(mgr: BrowserManager, identity: Identity,
         if not logged_out and storage_uid and not profile_user_seen:
             await page.goto(f"https://www.douyin.com/user/{storage_uid}",
                             wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(min(max(timeout_ms // 3, 2200), 5000))
+            await human_wait(page, min(max(timeout_ms // 3, 2200), 5000))
             final_url = page.url
             post_user = next(
                 (u for u in reversed(post_users)
@@ -1377,10 +1680,17 @@ async def fetch_self_profile(mgr: BrowserManager, identity: Identity,
         result.clear()
         error = f"{e!r}"
     finally:
-        try:
-            await page.close()
-        except Exception:
-            pass
+        finish = getattr(mgr, "finish_page", None)
+        if callable(finish):
+            try:
+                await finish(identity, page)
+            except Exception:
+                pass
+        else:
+            try:
+                await page.close()
+            except Exception:
+                pass
 
     if not result:
         if logged_out:
@@ -1390,10 +1700,11 @@ async def fetch_self_profile(mgr: BrowserManager, identity: Identity,
         elif not error:
             # 区分「接口没发出来」和「发了但取不到 user」——之前一律报后者,误导排查
             error = ("profile/self 命中但取不到 user" if hit_apis else "no_profile_xhr")
-        print(f"[self_profile] 未拿到资料; err={error}; final_url={final_url}; "
-              f"login_btn_visible={has_login_btn}; login_cookie={has_login_cookie}; "
-              f"storage_uid={bool(storage_uid)}; hit={hit_apis}; shapes={shapes}; "
-              f"api_seen({len(api_seen)})={api_seen[:25]}")
+        _log.warning(
+            "抖音本人资料未获取: err=%s final_url=%s login_btn=%s login_cookie=%s hit=%s",
+            error, final_url, has_login_btn, has_login_cookie, hit_apis,
+        )
+        _log.debug("抖音本人资料诊断: shapes=%s api_seen(%d)=%s", shapes, len(api_seen), api_seen[:25])
     return result, error
 
 
@@ -1441,7 +1752,7 @@ async def fetch_creator_comments(mgr: BrowserManager, identity: Identity,
     page.on("response", on_response)
     try:
         await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(settle_ms)
+        await human_wait(page, settle_ms)
         # 若被重定向到登录页,说明创作者登录态失效
         if "/login" in page.url or "passport" in page.url:
             error = "创作者登录态已失效,请重新创作者登录"
@@ -1449,11 +1760,8 @@ async def fetch_creator_comments(mgr: BrowserManager, identity: Identity,
             stagnant = 0
             for _ in range(max_scrolls):
                 before = len(collected)
-                try:
-                    await page.evaluate("() => window.scrollBy(0, document.body.scrollHeight)")
-                except Exception:
-                    pass
-                await page.wait_for_timeout(settle_ms)
+                await _douyin_scroll_box(page, _FIND_PROFILE_SCROLL_BOX_JS)
+                await human_wait(page, settle_ms)
                 if len(collected) == before:
                     stagnant += 1
                     if stagnant >= 2:
@@ -1472,3 +1780,117 @@ async def fetch_creator_comments(mgr: BrowserManager, identity: Identity,
 
     new = [c for cid, c in collected.items() if cid not in known_cids]
     return new, error
+
+
+async def fetch_douyin_home_feed(
+    mgr: BrowserManager,
+    identity: Identity,
+    *,
+    max_results: int = 20,
+    max_scrolls: int = 3,
+    settle_ms: int = 2600,
+    block_media: bool = True,
+    context=None,
+) -> Tuple[List[dict], str]:
+    """在账号隔离浏览器中打开抖音首页「推荐」流并拦截 /aweme/v1/web/tab/feed/ 响应。
+
+    采用低频拟人翻页与阅读停留；遇到登录失效或验证码中间页立刻停止并回报上层熔断。
+    """
+    import random
+
+    limit = max(1, min(40, int(max_results or 20)))
+    rounds = max(1, min(5, int(max_scrolls or 3)))
+    collected: Dict[str, dict] = {}
+    error = ""
+    risk_hit = ""
+    auth_hit = False
+
+    if context is not None:
+        page = next((candidate for candidate in context.pages
+                     if candidate.url == "about:blank"), None)
+        page = page or await context.new_page()
+    else:
+        page = await mgr.new_page(identity, block_media)
+
+    async def on_response(resp):
+        nonlocal risk_hit, auth_hit
+        url = str(resp.url or "")
+        if not any(m in url for m in (
+            "/aweme/v1/web/tab/feed/",
+            "/aweme/v1/web/module/feed/",
+            "/aweme/v1/web/aweme/feed/",
+        )):
+            return
+        try:
+            payload = await resp.json()
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        if _douyin_search_needs_verification(payload):
+            risk_hit = "verification_required:抖音推荐流触发安全验证"
+            return
+        code = payload.get("status_code")
+        if code not in (None, 0, "0"):
+            msg = str(payload.get("status_msg") or "").lower()
+            if str(code) in {"8", "2483"} or "login" in msg or "未登录" in msg:
+                auth_hit = True
+            elif any(k in msg for k in ("verify", "captcha", "risk", "验证", "风控")):
+                risk_hit = f"verification_required:{msg or code}"
+            return
+        for raw in (payload.get("aweme_list") or []):
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("is_ads") or raw.get("raw_ad_data") or raw.get("cell_room"):
+                continue
+            aid = str(raw.get("aweme_id") or "").strip()
+            if aid and aid not in collected:
+                collected[aid] = raw
+
+    page.on("response", on_response)
+    try:
+        await page.goto("https://www.douyin.com/?recommend=1", wait_until="domcontentloaded", timeout=30000)
+        await human_wait(page, max(2200, int(settle_ms)))
+        cur_url = str(getattr(page, "url", "") or "").lower()
+        if any(k in cur_url for k in ("verify", "captcha", "verifycenter")):
+            risk_hit = "verification_required:抖音首页弹出安全验证页"
+        elif await douyin_login_prompt_visible(page) is True and not collected:
+            auth_hit = True
+
+        stagnant = 0
+        for _ in range(rounds):
+            if risk_hit or auth_hit or len(collected) >= limit:
+                break
+            before = len(collected)
+            # 首页推荐流通过下键或滚轮切换，穿插拟人阅读停留避免“0 完播速刷”污染推荐画像
+            for _step in range(3):
+                if len(collected) >= limit or risk_hit or auth_hit:
+                    break
+                try:
+                    await page.keyboard.press("ArrowDown")
+                except Exception:
+                    await human_scroll(page, distance=760, direction=1, settle=False)
+                await human_wait(page, int(random.uniform(1400, 2600)))
+            await human_wait(page, int(random.uniform(1200, 2200)))
+            if len(collected) == before:
+                stagnant += 1
+                if stagnant >= 2:
+                    break
+            else:
+                stagnant = 0
+
+        if risk_hit:
+            error = risk_hit
+        elif auth_hit and not collected:
+            error = "logged_out:抖音登录态已失效，请重新登录"
+        elif not collected:
+            error = "未拦截到抖音首页推荐流响应（可能页面结构变化或账号需人工验证）"
+    except Exception as exc:
+        error = f"打开抖音首页推荐流失败: {exc!r}"
+    finally:
+        if context is None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+    return list(collected.values())[:limit], error

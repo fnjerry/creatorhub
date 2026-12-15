@@ -46,7 +46,6 @@ Pygments==2.20.0
 pyinstaller==6.22.2
 pyinstaller-hooks-contrib==2026.7
 pystray==0.19.5
-pytest==9.1.1
 python-dotenv==1.2.2
 python-multipart==0.0.32
 pythonnet==3.1.0
@@ -68,4 +67,5 @@ uvicorn==0.34.0
 watchfiles==1.2.0
 websockets==16.0
 xhshow==0.2.0
-yt-dlp==2026.7.4
+yt-dlp==2026.10.21
+yt-dlp-ejs==0.8.0

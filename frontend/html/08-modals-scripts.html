@@ -1,0 +1,341 @@
+</main>
+</div>
+
+<!-- 预览 lightbox -->
+<div id="preview" class="pv-overlay" style="display:none" onclick="if(event.target.id==='preview')hidePreview()" role="dialog" aria-modal="true" aria-label="作品预览">
+  <div class="pv-box">
+    <button class="pv-close" onclick="hidePreview()" aria-label="关闭预览"><svg><use href="#i-x"/></svg></button>
+    <div class="pv-media" id="pv-media"></div>
+    <div class="pv-cap" id="pv-cap"></div>
+  </div>
+</div>
+
+<!-- 跨平台转发 · 编辑后推送 -->
+<div id="repost" class="pv-overlay" style="display:none" onclick="if(event.target.id==='repost')hideRepost()" role="dialog" aria-modal="true" aria-labelledby="rp-head">
+  <div class="rp-box">
+    <div class="ui-modal-head">
+      <div class="ui-modal-heading"><span class="ui-modal-icon" aria-hidden="true"><svg><use href="#i-send"/></svg></span><h2 id="rp-head" tabindex="-1">发小红书 · 编辑后推送</h2></div>
+      <button class="pv-close" onclick="hideRepost()" aria-label="关闭"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="stack" id="rp-body">
+      <div id="rp-thumbs" class="rp-thumbs" style="display:none"></div>
+      <div>
+        <label class="field" for="rp-acc">发布账号</label>
+        <select id="rp-acc" aria-label="发布账号"></select>
+      </div>
+      <div class="row dy-repost-only" id="rp-dy-opts" style="display:none;gap:14px;flex-wrap:wrap">
+        <div style="flex:1 1 190px;min-width:150px">
+          <label class="field" for="rp-visibility" style="white-space:nowrap">谁可以看</label>
+          <select id="rp-visibility" aria-label="谁可以看" style="width:100%">
+            <option value="public">公开</option>
+            <option value="friends">好友可见</option>
+            <option value="private">仅自己可见</option>
+          </select>
+        </div>
+        <div style="flex:1 1 190px;min-width:150px">
+          <label class="field" for="rp-allowsave" style="white-space:nowrap">保存权限</label>
+          <select id="rp-allowsave" aria-label="保存权限" style="width:100%">
+            <option value="1">允许他人保存</option>
+            <option value="0">不允许</option>
+          </select>
+        </div>
+      </div>
+      <div class="stack" id="rp-sh-opts" style="display:none">
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="field" for="rp-sh-collection">添加到合集（可选）</label>
+            <input id="rp-sh-collection" list="pub-sh-collection-list" maxlength="60" placeholder="填写该账号已有合集名">
+          </div>
+          <div class="form-field">
+            <label class="field" for="rp-sh-link-type">链接挂载（可选）</label>
+            <select id="rp-sh-link-type" aria-label="转发视频号链接挂载类型" onchange="syncRepostChannelsFields()">
+              <option value="none">不挂载链接</option>
+              <option value="native_drama">视频号剧集</option>
+              <option value="mini_drama">小程序短剧</option>
+              <option value="miniapp">小程序</option>
+              <option value="finder_drama">付费合集·剧集</option>
+              <option value="course">付费合集·课程</option>
+              <option value="mp_article">公众号文章</option>
+              <option value="red_envelope">红包封面</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-field" id="rp-sh-link-target-wrap" style="display:none">
+          <label class="field" for="rp-sh-link-target" id="rp-sh-link-target-label">挂载目标名称 / 链接</label>
+          <input id="rp-sh-link-target" maxlength="500" placeholder="输入精确剧名、小程序服务路径或公众号文章链接">
+        </div>
+      </div>
+      <div>
+        <label class="field" for="rp-title" id="rp-title-label">标题(≤20 字)</label>
+        <input id="rp-title" maxlength="20" placeholder="给笔记起个标题">
+      </div>
+      <div>
+        <label class="field" for="rp-desc">正文</label>
+        <div class="rp-src" id="rp-src"></div>
+        <textarea id="rp-desc" rows="4" placeholder="正文内容…"></textarea>
+      </div>
+      <div class="form-grid">
+        <div><label class="field" for="rp-topics">话题</label><input id="rp-topics" placeholder="逗号分隔，不用带 #"></div>
+        <div><label class="field" for="rp-when">定时发布</label><input type="datetime-local" id="rp-when" aria-label="定时发布（留空尽快发布）"></div>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field" for="rp-action">提交模式</label>
+          <select id="rp-action" aria-label="提交模式">
+            <option value="publish">直接发布</option>
+            <option value="draft">暂存到目标平台草稿箱</option>
+          </select>
+        </div>
+        <div id="rp-cover-wrap">
+          <label class="field" for="rp-cover">自定义封面（可选）</label>
+          <div class="filepick pub-cover-drop compact" id="rp-cover-drop">
+            <input type="file" id="rp-cover" class="filepick-input" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" aria-label="选择自定义封面">
+            <div class="filepick-cta"><svg><use href="#i-image"/></svg><span><b>选择封面图</b>（留空用默认）</span></div>
+            <div class="filepick-list" id="rp-cover-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="ui-modal-footer">
+      <span class="mut" id="rp-msg" role="status" tabindex="-1"></span>
+      <div class="row" id="rp-actions">
+        <button class="ghost" onclick="hideRepost()">取消</button>
+        <button class="ghost" id="rp-save-draft" onclick="submitRepost({ saveAsDraft: true })"><svg aria-hidden="true"><use href="#i-edit"/></svg>存为本地草稿</button>
+        <button id="rp-submit" onclick="submitRepost()"><svg aria-hidden="true"><use href="#i-send"/></svg>确认推送</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 作品评论(弹窗) -->
+<div id="collection-comments-modal" class="pv-overlay" style="display:none" role="dialog" aria-modal="true"
+     aria-labelledby="collection-comments-title" onclick="if(event.target.id==='collection-comments-modal')hideCollectionComments()">
+  <div class="rp-box cc-modal-box">
+    <div class="ui-modal-head cc-modal-head">
+      <div class="ui-modal-heading">
+        <span class="ui-modal-icon" aria-hidden="true"><svg><use href="#i-msg"/></svg></span>
+        <div class="cc-modal-title-wrap">
+          <div class="cc-modal-title-row">
+            <h2 id="collection-comments-title">采集评论</h2>
+            <span class="cc-platform-pill" id="collection-comments-platform" hidden></span>
+          </div>
+          <p class="cc-modal-sub" id="collection-comments-subtitle">支持全平台评论检索、排序、按用户去重与分批导出</p>
+        </div>
+      </div>
+      <button type="button" class="pv-close" onclick="hideCollectionComments()" aria-label="关闭"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+
+    <div class="cc-modal-controls">
+      <div class="collection-comment-filters cc-filter-card">
+        <div class="cc-filter-row primary">
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-scope">评论范围</label>
+            <select id="collection-comments-scope" onchange="scheduleCollectionCommentFilter(true)" aria-label="评论范围">
+              <option value="">全部作品</option>
+            </select>
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-q">评论关键词</label>
+            <input id="collection-comments-q" type="search" placeholder="搜索评论内容关键词…" oninput="scheduleCollectionCommentFilter()">
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-sort">排序方式</label>
+            <select id="collection-comments-sort" onchange="scheduleCollectionCommentFilter(true)" aria-label="评论排序方式">
+              <option value="latest">最新评论</option>
+              <option value="likes_desc">点赞最多</option>
+              <option value="oldest">最早评论</option>
+            </select>
+          </div>
+        </div>
+        <div class="cc-filter-row secondary">
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-region">地区</label>
+            <input id="collection-comments-region" placeholder="如：广东" oninput="scheduleCollectionCommentFilter()">
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-secuid" id="collection-comments-secuid-label">用户 ID / sec_uid</label>
+            <input id="collection-comments-secuid" placeholder="输入用户标识片段" oninput="scheduleCollectionCommentFilter()">
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="collection-comments-reply-type">评论类型</label>
+            <select id="collection-comments-reply-type" onchange="scheduleCollectionCommentFilter(true)" aria-label="评论类型">
+              <option value="">全部评论</option>
+              <option value="top">仅主评论</option>
+              <option value="reply">仅回复</option>
+            </select>
+          </div>
+          <label class="cc-dedupe-pill" title="跨作品保留每位用户的最新评论">
+            <input type="checkbox" id="collection-comments-dedupe" onchange="scheduleCollectionCommentFilter(true)">
+            <span class="cc-dedupe-copy">
+              <b id="collection-comments-dedupe-label">按用户去重</b>
+              <span>保留最新评论</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="cc-toolbar">
+        <div class="cc-toolbar-meta">
+          <span class="cc-count-badge" id="collection-comments-count" role="status" aria-live="polite">—</span>
+          <span class="cc-active-filters" id="collection-comments-active-badge" hidden></span>
+        </div>
+        <div class="collection-comment-filter-actions cc-toolbar-actions">
+          <button type="button" class="ghost sm" id="collection-comments-reset" onclick="resetCollectionCommentFilters()"><svg aria-hidden="true"><use href="#i-refresh"/></svg>重置</button>
+          <button type="button" class="ghost sm cc-export-btn" id="collection-comments-export" onclick="exportFilteredCollectionComments(this)"><svg aria-hidden="true"><use href="#i-download"/></svg>导出当前结果</button>
+        </div>
+      </div>
+
+      <div id="collection-comments-work-banner" class="cc-work-banner" hidden></div>
+    </div>
+
+    <div id="collection-comments-list" class="cc-list-scroll" aria-live="polite"></div>
+
+    <div class="ui-modal-footer cc-modal-footer">
+      <div id="collection-comments-pager" class="collection-comment-pager rich-pager" hidden></div>
+    </div>
+  </div>
+</div>
+
+<div id="wcmodal" class="pv-overlay" style="display:none" role="dialog" aria-modal="true"
+     aria-labelledby="wc-title" onclick="if(event.target.id==='wcmodal')hideWorkComments()">
+  <div class="rp-box cc-modal-box wc-modal-box">
+    <div class="ui-modal-head cc-modal-head">
+      <div class="ui-modal-heading">
+        <span class="ui-modal-icon" aria-hidden="true"><svg><use href="#i-msg"/></svg></span>
+        <div class="cc-modal-title-wrap">
+          <div class="cc-modal-title-row">
+            <h2 id="wc-title">作品评论</h2>
+            <span class="cc-platform-pill" id="wc-platform" hidden></span>
+          </div>
+          <p class="cc-modal-sub" id="wc-subtitle">本地已同步评论列表，支持检索与分页浏览</p>
+        </div>
+      </div>
+      <button type="button" class="pv-close" onclick="hideWorkComments()" aria-label="关闭"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+
+    <div class="cc-modal-controls wc-modal-controls">
+      <div class="cc-filter-card wc-filter-card">
+        <div class="cc-filter-row wc-filter-row">
+          <div class="cc-filter-field">
+            <label class="field" for="wc-q">关键词 / 用户</label>
+            <input id="wc-q" type="search" placeholder="搜索评论内容、昵称或用户 ID…" oninput="scheduleWorkCommentFilter()">
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="wc-reply-type">类型</label>
+            <select id="wc-reply-type" onchange="scheduleWorkCommentFilter(true)" aria-label="作品评论类型">
+              <option value="">全部评论</option>
+              <option value="top">仅主评论</option>
+              <option value="reply">仅回复</option>
+            </select>
+          </div>
+          <div class="cc-filter-field">
+            <label class="field" for="wc-sort">排序</label>
+            <select id="wc-sort" onchange="scheduleWorkCommentFilter(true)" aria-label="作品评论排序">
+              <option value="latest">最新评论</option>
+              <option value="likes_desc">点赞最多</option>
+              <option value="oldest">最早评论</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="cc-toolbar">
+        <div class="cc-toolbar-meta">
+          <span class="cc-count-badge" id="wc-count" role="status" aria-live="polite">—</span>
+        </div>
+        <div class="cc-toolbar-actions">
+          <button type="button" class="ghost sm" onclick="syncWorkComments()"><svg aria-hidden="true"><use href="#i-download"/></svg>抓取最新评论</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="wc-list" class="cc-list-scroll" aria-live="polite"></div>
+
+    <div class="ui-modal-footer cc-modal-footer">
+      <div id="wc-pager" class="collection-comment-pager rich-pager" hidden></div>
+    </div>
+  </div>
+</div>
+
+<!-- 通用模态(下拉选择 / 文本输入),替代浏览器原生 prompt -->
+<div id="uimodal" class="pv-overlay" style="display:none" role="dialog" aria-modal="true"
+     aria-labelledby="ui-title" aria-describedby="ui-hint" onclick="if(event.target.id==='uimodal')uiModalCancel()">
+  <div class="rp-box" style="width:min(94vw,480px)">
+    <div class="ui-modal-head">
+      <div class="ui-modal-heading"><span class="ui-modal-icon" aria-hidden="true"><svg><use id="ui-icon" href="#i-edit"/></svg></span><h2 id="ui-title">选择</h2></div>
+      <button class="pv-close" onclick="uiModalCancel()" aria-label="关闭"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+      <p class="mut" id="ui-hint"></p>
+    </div>
+    <div id="ui-body" class="stack" tabindex="-1"></div>
+    <div class="ui-modal-footer">
+      <div id="ui-feedback" class="ui-feedback" role="alert" tabindex="-1" hidden></div>
+      <div class="row" id="ui-actions">
+        <button class="ghost" onclick="uiModalCancel()">取消</button>
+        <button id="ui-ok" onclick="uiModalOk()"><svg aria-hidden="true"><use href="#i-check"/></svg>确定</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="douyin-cli-auth-modal" class="pv-overlay" style="display:none" role="dialog" aria-modal="true"
+     aria-labelledby="dy-cli-auth-title" onclick="if(event.target.id==='douyin-cli-auth-modal')CreatorHubDouyinCli.closeAuthModal()">
+  <div class="rp-box dy-cli-modal-box">
+    <div class="ui-modal-head">
+      <div class="ui-modal-heading"><span class="ui-modal-icon" aria-hidden="true"><svg><use href="#i-qr"/></svg></span><h2 id="dy-cli-auth-title">抖音官方 CLI 扫码授权</h2></div>
+      <button class="pv-close" onclick="CreatorHubDouyinCli.closeAuthModal()" aria-label="关闭"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="dy-cli-qr-body">
+      <div class="dy-cli-qr-steps">
+        <span>1. 打开抖音扫一扫</span>
+        <span>2. 手机点击确认授权</span>
+        <span>3. 自动生效</span>
+      </div>
+      <div class="dy-cli-qr-frame">
+        <span class="dy-cli-qr-placeholder" id="dy-cli-auth-qr-loading">正在生成官方二维码…</span>
+        <img id="dy-cli-auth-qr" alt="抖音官方 CLI 授权二维码" hidden>
+      </div>
+      <div class="dy-cli-auth-pill" id="dy-cli-auth-status-wrap" role="status" aria-live="polite">
+        <span class="dy-cli-auth-dot"></span>
+        <span id="dy-cli-auth-status">准备中…</span>
+      </div>
+      <div class="dy-cli-qr-extra">
+        <a href="https://lf3-cdn-tos.draftstatic.com/obj/ies-hotsoon-draft/microapp/86028a46-aa98-44d8-96eb-7b6add11cbe9.html" target="_blank" rel="noopener noreferrer">官方使用说明</a>
+        <button type="button" class="dy-cli-link-btn" id="dy-cli-copy-url-btn" hidden onclick="CreatorHubDouyinCli.copyVerificationUrl()">无法扫码？复制授权链接</button>
+      </div>
+    </div>
+    <div class="dy-cli-modal-footer">
+      <button type="button" class="ghost sm" onclick="CreatorHubDouyinCli.refreshQr()"><svg aria-hidden="true"><use href="#i-refresh"/></svg>换一个码</button>
+      <div class="dy-cli-modal-footer-right">
+        <button type="button" class="ghost sm" onclick="CreatorHubDouyinCli.closeAuthModal()">取消</button>
+        <button type="button" class="sm" onclick="CreatorHubDouyinCli.checkAuthOnce()"><svg aria-hidden="true"><use href="#i-check"/></svg>我已扫码，立即核对</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="risk-event-modal" class="pv-overlay" style="display:none" role="dialog" aria-modal="true"
+     aria-labelledby="risk-event-title" onclick="if(event.target.id==='risk-event-modal')hideRiskEvents()">
+  <div class="rp-box" style="width:min(94vw,840px);max-height:88vh;display:flex;flex-direction:column">
+    <button class="pv-close" onclick="hideRiskEvents()" aria-label="关闭"><svg><use href="#i-x"/></svg></button>
+    <h2 id="risk-event-title">风险事件</h2>
+    <div class="mut" id="risk-event-subtitle" style="font-size:12px;margin:-8px 0 12px">最近事件</div>
+    <div class="risk-event-list" id="risk-event-list"></div>
+  </div>
+</div>
+
+<dialog class="command-dialog" id="command-dialog" aria-labelledby="command-title" aria-describedby="command-hint">
+  <div class="command-header"><h2 id="command-title">搜索功能</h2><button class="ghost" id="command-close" type="button" aria-label="关闭功能搜索"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <div class="command-search"><input id="command-search" type="search" placeholder="搜索页面、功能或设置…" aria-label="搜索页面或功能" aria-controls="command-results" autocomplete="off"></div>
+  <div class="command-results" id="command-results"></div>
+  <p class="command-hint" id="command-hint">↑ ↓ 选择 · Enter 打开 · Esc 关闭 · 仅显示当前平台可用功能</p>
+</dialog>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
+<div id="agent-root"></div>
+<button id="backtop" class="ghost" type="button" tabindex="-1" aria-hidden="true" onclick="window.scrollTo({top:0,behavior:'smooth'})" aria-label="返回顶部" title="返回顶部"><svg><use href="#i-next"/></svg></button>
+
+<script src="/static/submissions.js"></script>
+<script src="/static/engine-settings.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/workspace-ui.js"></script>
+<script src="/static/workbench.js"></script>
+</body>
+</html>

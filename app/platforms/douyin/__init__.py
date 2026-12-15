@@ -5,6 +5,17 @@ from .extract import (parse_aweme, parse_comment, parse_creator_comment,
 from .resolve import resolve_sec_uid, resolve_aweme_id, looks_like_video
 from .qrlogin import QRLoginSession
 from .publish import publish_douyin
+from .open_cli import (
+    DouyinOpenCliClient,
+    cleanup_account_cli_auth,
+    find_douyin_open_cli,
+    install_douyin_open_cli,
+    is_account_cli_authorized,
+    is_cli_meta_stale,
+    list_authorized_account_ids,
+    pick_authorized_cli_client,
+    read_account_cli_meta,
+)
 
 __all__ = [
     "DouyinClient", "cookie_from_state",
@@ -13,4 +24,8 @@ __all__ = [
     "parse_self_user", "safe_title", "Aweme", "MediaItem",
     "resolve_sec_uid", "resolve_aweme_id", "looks_like_video", "QRLoginSession",
     "publish_douyin",
+    "DouyinOpenCliClient", "find_douyin_open_cli",
+    "cleanup_account_cli_auth", "read_account_cli_meta",
+    "is_account_cli_authorized", "is_cli_meta_stale", "list_authorized_account_ids",
+    "pick_authorized_cli_client", "install_douyin_open_cli",
 ]

@@ -6,10 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+
+_log = logging.getLogger("creatorhub.browser.xhs")
 import urllib.parse
 from typing import Dict, List, Optional, Set, Tuple
 
+from .human_interaction import (
+    DEFAULT_HUMAN_ENGINE,
+    human_click_first,
+    human_fill_first,
+    human_scroll,
+    human_wait,
+)
 from .identity import Identity
 from .manager import BrowserManager
 
@@ -20,6 +30,7 @@ SEARCH_API = "/api/sns/web/v2/search/notes"
 SEARCH_API_LEGACY = "/api/sns/web/v1/search/notes"
 FEED_API = "/api/sns/web/v1/feed"
 COMMENT_API = "/api/sns/web/v2/comment/page"
+SUB_COMMENT_API = "/api/sns/web/v2/comment/sub/page"
 # 小红书网页端「当前登录用户」接口(旧的 v1/user/selfinfo 已不再用)
 USER_ME_API = "/api/sns/web/v2/user/me"
 FAVORITE_BOARDS_API = "/api/sns/web/v1/board/user"
@@ -279,6 +290,76 @@ async def _scroll_collection(mgr: BrowserManager, page, collection: dict,
             stagnant = 0
 
 
+async def _scroll_profile_notes(
+    mgr: BrowserManager,
+    page,
+    collection: dict,
+    max_steps: int,
+    *,
+    page_batches: List[List[str]],
+    get_has_more,
+    stop_ids: Set[str] | None = None,
+    min_scrolls: int = 2,
+) -> None:
+    """Multi-stroke damped scrolling for XHS/Rednote creator profile feeds."""
+    steps = max(0, min(100, int(max_steps or 0)))
+    min_rounds = max(1, min(int(min_scrolls or 1), max(1, steps)))
+    stagnant = 0
+    for step_idx in range(steps):
+        before = len(collection)
+        batches_before = len(page_batches)
+        strokes = int(DEFAULT_HUMAN_ENGINE.rng.randint(2, 3))
+        for _ in range(strokes):
+            amount = int(DEFAULT_HUMAN_ENGINE.rng.randint(620, 1120))
+            try:
+                await mgr.xhs_interaction.scroll_step(page, distance=amount, settle=False)
+            except TypeError:
+                await mgr.xhs_interaction.scroll_step(page)
+            await human_wait(page, int(DEFAULT_HUMAN_ENGINE.rng.randint(480, 860)))
+            if len(page_batches) > batches_before or len(collection) > before:
+                break
+        await human_wait(
+            page,
+            int(DEFAULT_HUMAN_ENGINE.rng.randint(900, 1450))
+            if len(page_batches) > batches_before
+            else int(DEFAULT_HUMAN_ENGINE.rng.randint(1450, 2150)),
+        )
+        fresh_batches = page_batches[batches_before:]
+        if (
+            stop_ids
+            and step_idx + 1 >= min_rounds
+            and any(batch and all(nid in stop_ids for nid in batch) for batch in fresh_batches)
+        ):
+            return
+        if len(collection) == before:
+            has_more = get_has_more()
+            if collection and has_more is False:
+                return
+            if collection and has_more is True and stagnant < 3:
+                try:
+                    await mgr.xhs_interaction.scroll_step(
+                        page, direction=-1, distance=320, settle=False
+                    )
+                    await human_wait(page, 260)
+                    await mgr.xhs_interaction.scroll_step(
+                        page,
+                        distance=int(DEFAULT_HUMAN_ENGINE.rng.randint(950, 1400)),
+                        settle=False,
+                    )
+                except TypeError:
+                    await mgr.xhs_interaction.scroll_step(page)
+                await human_wait(page, 1200)
+                if len(collection) > before:
+                    stagnant = 0
+                    continue
+            stagnant += 1
+            limit = 4 if has_more is True else 3
+            if collection and step_idx + 1 >= min_rounds and stagnant >= limit:
+                return
+        else:
+            stagnant = 0
+
+
 async def _xhs_reading_pause(
         mgr: BrowserManager, *, content_length: int = 0) -> None:
     pause = getattr(getattr(mgr, "xhs_interaction", None),
@@ -308,10 +389,16 @@ async def _xhs_page_failure(page) -> str:
     possible explanation.
     """
     current_url = str(getattr(page, "url", "") or "").lower()
-    if "/website-login/captcha" in current_url or "error_code=300012" in current_url:
+    if any(marker in current_url for marker in (
+        "/website-login/captcha", "/website-login/error", "redcaptcha",
+        "error_code=300011", "error_code=300012",
+        "error_code=300013", "error_code=300015",
+    )):
         return "captcha:小红书要求安全验证"
     if "passport" in current_url or "/login" in current_url:
         return "logged_out:小红书登录态已失效"
+    if "/404" in current_url:
+        return "not_found:当前笔记无法直接访问（若仅填写纯笔记 ID，请改用带 xsec_token 的完整小红书笔记分享链接）"
     try:
         login_visible = await page.get_by_text(
             "登录", exact=True).first.is_visible(timeout=1200)
@@ -334,8 +421,14 @@ async def _xhs_page_failure(page) -> str:
     normalized = " ".join(str(body_text or "").split())
     if any(marker in normalized for marker in (
             "请求太频繁", "请求频繁", "操作频繁", "访问频繁",
-            "一分钟后再试", "安全验证", "扫码验证身份")):
+            "一分钟后再试", "安全验证", "安全限制", "扫码验证身份",
+            "账号异常", "网络连接异常", "人机验证", "滑块验证")):
         return f"captcha:小红书平台频控/安全验证：{normalized[:120]}"
+    if len(normalized) <= 320 and any(
+        marker in normalized
+        for marker in ("当前笔记暂时无法浏览", "你访问的页面不见了", "笔记不存在", "该笔记因违规无法查看")
+    ):
+        return "not_found:当前笔记无法访问或已不可见（若仅填纯笔记 ID，请粘贴带 xsec_token 的完整笔记分享链接）"
     return ""
 
 
@@ -343,7 +436,7 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
                           known_ids: Set[str], xsec_token: str = "", xsec_source: str = "",
                           max_scrolls: int = 8, settle_ms: int = 1800,
                           block_media: bool = True, open_url: str = "",
-                          ssr_fallback: bool = False,
+                          ssr_fallback: bool = True,
                           keep_context: bool = False,
                           ) -> Tuple[List[dict], Optional[dict], str]:
     """打开创作者主页并下滑,拦截 user_posted 收集笔记精简卡片。
@@ -352,22 +445,29 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
     ssr_fallback=True 时额外直读 __INITIAL_STATE__ 里 SSR 直出的首屏笔记
     (本账号同步用:首屏不发 user_posted,纯拦截抓不到)。"""
     collected: Dict[str, dict] = {}
+    page_batches: List[List[str]] = []
+    last_has_more: Optional[bool] = None
     author: Optional[dict] = None
     error = ""
     api_seen = []
 
     async def on_response(resp):
-        nonlocal author
+        nonlocal author, last_has_more
         url = resp.url
         if "xiaohongshu.com" in url and "/api/sns/web/" in url and len(api_seen) < 40:
             api_seen.append(f"{resp.status} {url.split('?')[0].split('xiaohongshu.com')[-1]}")
         try:
             if USER_POSTED_API in url:
                 data = (await resp.json()).get("data") or {}
+                if "has_more" in data:
+                    last_has_more = bool(data.get("has_more"))
+                batch_ids: List[str] = []
                 for it in (data.get("notes") or []):
                     nid = str(it.get("note_id") or it.get("id") or "")
                     if nid:
+                        batch_ids.append(nid)
                         collected[nid] = it
+                page_batches.append(batch_ids)
             elif OTHERINFO_API in url and author is None:
                 data = (await resp.json()).get("data") or {}
                 if data:
@@ -388,13 +488,29 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
                 wait_until="domcontentloaded", timeout=30000)
             await responses.wait(
                 max(1500, min(5000, settle_ms)), on_response)
+            if ssr_fallback:
+                try:
+                    ssr_first = json.loads(
+                        await page.evaluate(_SSR_NOTES_JS) or "[]")
+                    for it in ssr_first:
+                        it = _decamel(it)
+                        nid = str(
+                            it.get("note_id") or it.get("id")
+                            or (it.get("note_card") or {}).get("note_id") or "")
+                        if nid and nid not in collected:
+                            collected[nid] = it
+                except Exception:
+                    pass
             if not collected:
                 page_failure = await _xhs_page_failure(page)
             if not page_failure:
                 await _xhs_reading_pause(
                     mgr, content_length=min(1200, 120 + len(collected) * 90))
-                await _scroll_collection(
-                    mgr, page, collected, max_scrolls, known_ids)
+                await _scroll_profile_notes(
+                    mgr, page, collected, max_scrolls,
+                    page_batches=page_batches,
+                    get_has_more=lambda: last_has_more,
+                    stop_ids=known_ids)
             # SSR 兜底/补全:首屏笔记直出在页面状态里,和拦截结果合并(不覆盖)
             if ssr_fallback:
                 try:
@@ -409,10 +525,9 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
                         if nid and nid not in collected:
                             collected[nid] = it
                             added += 1
-                    print(
-                        f"[xhs_notes] ssr_notes={len(ssr_items)} merged={added}")
+                    _log.debug("小红书 SSR 兜底合并笔记: ssr=%d merged=%d", len(ssr_items), added)
                 except Exception as e:
-                    print(f"[xhs_notes] ssr_fallback failed: {e!r}")
+                    _log.debug("小红书 SSR 兜底失败: %r", e)
             # otherinfo 也可能不再发 XHR，作者资料和首屏笔记一样从 SSR 读取。
             if author is None:
                 try:
@@ -430,8 +545,8 @@ async def fetch_xhs_notes(mgr: BrowserManager, identity: Identity, user_id: str,
             error = page_failure or "未拦截到笔记（创作者可能暂无公开笔记，或页面接口已调整）"
         if not collected:
             saw = any("user_posted" in a for a in api_seen)
-            print(f"[xhs_notes] user_id={user_id}; saw_posted_api={saw}; "
-                  f"final_url={final_url}; api_seen({len(api_seen)})={api_seen[:30]}")
+            _log.warning("小红书主页未拦截到笔记: saw_posted_api=%s final_url=%s", saw, final_url)
+            _log.debug("小红书主页 api_seen(%d)=%s", len(api_seen), api_seen[:30])
     except Exception as e:
         error = f"打开创作者主页失败: {e!r}"
 
@@ -500,10 +615,20 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
                 or content_type in {"video", "images"}
             )
             if filtered_search:
-                # 搜索筛选属于结果页 URL 状态。直接打开筛选后的结果页，确保首屏
-                # 和后续滚动由相同的平台条件产生，而不是只对综合结果做本地排序。
+                # 若当前页不在小红书域内，先经过 /explore 预热再带真实 Referer 跳转结果页，
+                # 避免 source=web_explore_feed 搭配空来源直接冷跳触发风控。
+                cur_host = str(getattr(page, "url", "") or "").lower()
+                if "xiaohongshu.com" not in cur_host:
+                    await page.goto(
+                        f"{_BASE}/explore",
+                        wait_until="domcontentloaded", timeout=30000)
+                    await mgr.xhs_interaction.pause(0.8, 1.6)
                 await page.goto(
-                    search_url, wait_until="domcontentloaded", timeout=30000)
+                    search_url,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                    referer=f"{_BASE}/explore",
+                )
                 response = await responses.wait(12000, on_response)
             else:
                 # 综合搜索首选正常入口和逐字输入。
@@ -551,9 +676,8 @@ async def fetch_xhs_search(mgr: BrowserManager, identity: Identity, keyword: str
             error = page_failure or "未拦截到搜索结果（关键词可能无结果，或页面接口已调整）"
         if not collected:
             saw = any("search/notes" in a for a in api_seen)
-            print(f"[xhs_search] kw={keyword!r}; typed={typed}; direct_fallback={direct_fallback}; "
-                  f"saw_search_api={saw}; "
-                  f"final_url={final_url}; api_seen({len(api_seen)})={api_seen[:30]}")
+            _log.warning("小红书页面搜索无结果: saw_search_api=%s final_url=%s", saw, final_url)
+            _log.debug("小红书搜索 api_seen(%d)=%s", len(api_seen), api_seen[:30])
     except Exception as e:
         error = f"打开搜索页失败: {e!r}"
 
@@ -601,7 +725,7 @@ async def fetch_xhs_favorite_boards(
                 try:
                     control = page.get_by_text(label, exact=True).first
                     if await control.is_visible(timeout=1200):
-                        await control.click()
+                        await DEFAULT_HUMAN_ENGINE.click_locator(control, page=page, timeout=3000)
                         break
                 except Exception:
                     continue
@@ -648,7 +772,7 @@ async def fetch_xhs_favorites(
                 try:
                     control = page.get_by_text(label, exact=True).first
                     if await control.is_visible(timeout=1200):
-                        await control.click()
+                        await DEFAULT_HUMAN_ENGINE.click_locator(control, page=page, timeout=3000)
                         break
                 except Exception:
                     continue
@@ -660,7 +784,7 @@ async def fetch_xhs_favorites(
                     try:
                         board = page.get_by_text(board_name, exact=True).first
                         if await board.is_visible(timeout=2500):
-                            await board.click()
+                            await DEFAULT_HUMAN_ENGINE.click_locator(board, page=page, timeout=3000)
                             opened = True
                     except Exception:
                         pass
@@ -670,7 +794,7 @@ async def fetch_xhs_favorites(
                         try:
                             board = page.locator(selector).first
                             if await board.is_visible(timeout=1200):
-                                await board.click()
+                                await DEFAULT_HUMAN_ENGINE.click_locator(board, page=page, timeout=3000)
                                 break
                         except Exception:
                             continue
@@ -746,35 +870,164 @@ async def fetch_xhs_note_detail(mgr: BrowserManager, identity: Identity, note_id
     return (result or None), error
 
 
+async def _focus_xhs_comment_pane(page) -> bool:
+    """将鼠标平滑移入笔记详情右侧可滚动评论容器，确保滚轮事件命中局部滚动区而非左侧媒体区。"""
+    for sel in (
+        "#noteContainer .note-scroller",
+        ".note-scroller",
+        "#noteContainer .interaction-container",
+        ".interaction-container",
+        ".comments-container",
+        '[class*="note-scroller"]',
+        '[class*="comments-container"]',
+        "#noteContainer",
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=400):
+                box = await loc.bounding_box()
+                if isinstance(box, dict) and float(box.get("width") or 0) > 32 and float(box.get("height") or 0) > 32:
+                    tx, ty = DEFAULT_HUMAN_ENGINE.sample_box_point(box)
+                    await DEFAULT_HUMAN_ENGINE.move_mouse(page, tx, ty)
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+async def _nudge_xhs_note_scroller(page) -> bool:
+    """定位右侧真正具备溢出高度的滚动容器并执行阻尼滚轮推进。"""
+    try:
+        box = await page.evaluate(
+            """() => {
+              const sels = [
+                '#noteContainer .note-scroller',
+                '.note-scroller',
+                '#noteContainer .interaction-container',
+                '.interaction-container',
+                '.comments-container',
+                '[class*="note-scroller"]',
+                '[class*="comments-container"]'
+              ];
+              for (const sel of sels) {
+                const el = document.querySelector(sel);
+                if (el && el.scrollHeight > el.clientHeight + 8) {
+                  const r = el.getBoundingClientRect();
+                  if (r.width > 40 && r.height > 40) {
+                    return { x: r.x, y: r.y, width: r.width, height: r.height };
+                  }
+                }
+              }
+              return null;
+            }"""
+        )
+        if not isinstance(box, dict) or not box.get("width"):
+            return False
+        tx, ty = DEFAULT_HUMAN_ENGINE.sample_box_point(box)
+        await DEFAULT_HUMAN_ENGINE.move_mouse(page, tx, ty)
+        await human_scroll(page, distance=560, settle=False)
+        return True
+    except Exception:
+        return False
+
+
 async def fetch_xhs_comments(mgr: BrowserManager, identity: Identity, note_id: str,
                              known_cids: Set[str], xsec_token: str = "",
                              xsec_source: str = "pc_feed", max_scrolls: int = 6,
-                             settle_ms: int = 1600, block_media: bool = True
+                             settle_ms: int = 1600, block_media: bool = True,
+                             keep_context: bool = False,
+                             include_replies: bool = True,
+                             meta_out: Optional[dict] = None,
                              ) -> Tuple[List[dict], str]:
-    """打开笔记页,下滑评论区,拦截 comment/page 收集评论。返回 (新评论原始列表, error)。"""
+    """打开笔记页，拟人聚焦右侧评论区滚动并拦截 comment/page 与 comment/sub/page。返回 (新评论原始列表, error)。"""
+    _ = block_media
     collected: Dict[str, dict] = {}
+    page_batches: List[List[str]] = []
+    saw_comment_response = False
+    has_more_comments = True
+    note_card_meta: dict = {}
     error = ""
     page_failure = ""
 
     async def on_response(resp):
-        if COMMENT_API in resp.url:
+        nonlocal saw_comment_response, has_more_comments
+        url = str(resp.url or "")
+        if "xiaohongshu.com" not in url:
+            return
+        if FEED_API in url:
             try:
-                data = (await resp.json()).get("data") or {}
+                fdata = (await resp.json()).get("data") or {}
+                for it in (fdata.get("items") or []):
+                    card = it.get("note_card") or {}
+                    if str(card.get("note_id") or it.get("id") or "") == note_id or not note_card_meta:
+                        note_card_meta.update(card)
+                        if it.get("xsec_token") and not note_card_meta.get("xsec_token"):
+                            note_card_meta["xsec_token"] = it["xsec_token"]
             except Exception:
-                return
+                pass
+            return
+        is_root = COMMENT_API in url
+        is_sub = SUB_COMMENT_API in url
+        if not is_root and not is_sub:
+            return
+        try:
+            payload = await resp.json()
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        if is_root:
+            if resp.status == 200 and (payload.get("success") is True or payload.get("code") == 0):
+                saw_comment_response = True
+                if "has_more" in data:
+                    has_more_comments = bool(data.get("has_more"))
+            batch_ids: List[str] = []
             for c in (data.get("comments") or []):
-                cid = str(c.get("id") or "")
+                cid = str(c.get("id") or c.get("comment_id") or "")
                 if cid:
+                    batch_ids.append(cid)
+                    prev = collected.get(cid)
+                    if prev and prev.get("sub_comments") and not c.get("sub_comments"):
+                        c = {**c, "sub_comments": prev["sub_comments"]}
                     collected[cid] = c
+            if batch_ids:
+                page_batches.append(batch_ids)
+        elif is_sub:
+            parsed_q = urllib.parse.parse_qs( urllib.parse.urlsplit(url).query )
+            root_id = (parsed_q.get("root_comment_id") or [""])[0]
+            sub_rows = data.get("comments") or []
+            if root_id and root_id in collected and isinstance(sub_rows, list):
+                existing = list(collected[root_id].get("sub_comments") or [])
+                seen_sub = {str(s.get("id") or s.get("comment_id") or "") for s in existing if isinstance(s, dict)}
+                for sub in sub_rows:
+                    sid = str(sub.get("id") or sub.get("comment_id") or "")
+                    if sid and sid not in seen_sub:
+                        existing.append(sub)
+                        seen_sub.add(sid)
+                collected[root_id] = {**collected[root_id], "sub_comments": existing}
+            else:
+                for sub in sub_rows:
+                    sid = str(sub.get("id") or sub.get("comment_id") or "")
+                    if sid:
+                        collected[sid] = sub
 
     try:
-        async with _visible_page_scope(mgr, identity, False) as page:
+        async with _visible_page_scope(mgr, identity, keep_context) as page:
             page.on("response", on_response)
             responses = _ResponseInbox(
-                page, lambda r: COMMENT_API in r.url and r.status == 200)
+                page, lambda r: (COMMENT_API in r.url or SUB_COMMENT_API in r.url) and r.status == 200)
             await page.goto(
                 _note_url(note_id, xsec_token, xsec_source),
                 wait_until="domcontentloaded", timeout=30000)
+            try:
+                ssr_card = _decamel(json.loads(
+                    await page.evaluate(_SSR_NOTE_DETAIL_JS, note_id) or "{}"))
+                if ssr_card:
+                    for k, v in ssr_card.items():
+                        note_card_meta.setdefault(k, v)
+            except Exception:
+                pass
             # 首屏评论也可能只存在 SSR 状态中，不再单独发 comment/page。
             try:
                 ssr_comments = _decamel(json.loads(
@@ -786,20 +1039,118 @@ async def fetch_xhs_comments(mgr: BrowserManager, identity: Identity, note_id: s
                         collected[cid] = comment
             except Exception:
                 pass
-            if not collected:
+
+            ssr_comment_total: Optional[int] = None
+            if note_card_meta:
+                s_interact = note_card_meta.get("interact_info") or note_card_meta.get("interactInfo") or {}
+                if isinstance(s_interact, dict) and ("comment_count" in s_interact or "commentCount" in s_interact):
+                    s_raw_cnt = str(s_interact.get("comment_count") if s_interact.get("comment_count") is not None else s_interact.get("commentCount") or "").strip()
+                    if s_raw_cnt in {"0", "评论"}:
+                        ssr_comment_total = 0
+                    elif s_raw_cnt.isdigit():
+                        ssr_comment_total = int(s_raw_cnt)
+
+            if not note_card_meta and not collected and not saw_comment_response:
                 page_failure = await _xhs_page_failure(page)
-            if not collected and not page_failure:
-                await responses.wait(
-                    max(1500, min(4000, settle_ms)), on_response)
-                if not collected:
-                    page_failure = await _xhs_page_failure(page)
+
+            ssr_satisfied = (
+                ssr_comment_total is not None
+                and (ssr_comment_total == 0 or (ssr_comment_total > 0 and len(collected) >= ssr_comment_total))
+            )
+
+            initial_wait_ms = max(3500, min(8000, int(settle_ms or 1600) * 3))
+            if not page_failure and not ssr_satisfied and not collected and not saw_comment_response:
+                await responses.wait(initial_wait_ms, on_response)
+
             if not page_failure:
-                await _scroll_collection(
-                    mgr, page, collected, max_scrolls, known_cids)
-            if not collected:
-                page_failure = await _xhs_page_failure(page)
+                await _focus_xhs_comment_pane(page)
+                if note_card_meta:
+                    caption_len = sum(
+                        len(str(note_card_meta.get(k) or ""))
+                        for k in ("title", "display_title", "desc")
+                    )
+                    await _xhs_reading_pause(
+                        mgr,
+                        content_length=(80 if ssr_satisfied else min(900, max(100, caption_len))),
+                    )
+
+                if not ssr_satisfied and not collected and not saw_comment_response:
+                    if await _nudge_xhs_note_scroller(page):
+                        await responses.wait(2600, on_response)
+
+                if not ssr_satisfied and not collected and not saw_comment_response:
+                    page_failure = await _xhs_page_failure(page)
+
+            if not page_failure and not ssr_satisfied:
+                stagnant = 0
+                for step_idx in range(max(0, int(max_scrolls))):
+                    if saw_comment_response and not has_more_comments:
+                        break
+                    before = len(collected)
+                    batches_before = len(page_batches)
+                    await _focus_xhs_comment_pane(page)
+                    await mgr.xhs_interaction.scroll_step(page)
+                    if len(collected) == before:
+                        await _nudge_xhs_note_scroller(page)
+                    await responses.wait(1800, on_response)
+                    fresh_batches = page_batches[batches_before:]
+                    # 跳过首屏置顶/高赞老热评后，若后续新翻出的一整页评论全部已知，则自然停止翻页
+                    if (
+                        known_cids
+                        and step_idx >= 1
+                        and fresh_batches
+                        and all(batch and all(cid in known_cids for cid in batch) for batch in fresh_batches)
+                    ):
+                        break
+                    if len(collected) == before:
+                        stagnant += 1
+                        if stagnant >= 2:
+                            break
+                    else:
+                        stagnant = 0
+
+                if include_replies and collected:
+                    for _ in range(min(3, max(1, int(max_scrolls or 2) // 2))):
+                        try:
+                            more_btns = page.locator('.show-more, [class*="show-more"]')
+                            cnt = await more_btns.count()
+                            if cnt <= 0:
+                                break
+                            clicked_any = False
+                            for idx in range(min(cnt, 4)):
+                                btn = more_btns.nth(idx)
+                                if await btn.is_visible(timeout=300):
+                                    await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=2000)
+                                    clicked_any = True
+                                    await mgr.xhs_interaction.pause(0.42, 0.85)
+                            if not clicked_any:
+                                break
+                            await responses.wait(1600, on_response)
+                        except Exception:
+                            break
+
+            if not collected and not saw_comment_response:
+                page_failure = page_failure or await _xhs_page_failure(page)
+        if isinstance(meta_out, dict) and note_card_meta:
+            meta_out["note_card"] = note_card_meta
+        expected_total = 0
+        if note_card_meta:
+            interact = note_card_meta.get("interact_info") or note_card_meta.get("interactInfo") or {}
+            if isinstance(interact, dict):
+                raw_cnt = str(interact.get("comment_count") or interact.get("commentCount") or "0").strip()
+                if raw_cnt.isdigit():
+                    expected_total = int(raw_cnt)
+                elif raw_cnt and raw_cnt != "0":
+                    expected_total = 1
         if not collected and not error:
-            error = page_failure or "未拦截到评论（笔记可能暂无评论，或 xsec_token 已过期）"
+            if page_failure:
+                error = page_failure
+            elif not saw_comment_response and (not note_card_meta or expected_total > 0):
+                error = (
+                    "未读取到评论区响应（如仅填写纯笔记 ID，建议改填带 xsec_token 的完整小红书笔记分享链接）"
+                    if not xsec_token
+                    else "未拦截到评论接口响应（笔记可能不可见，或 xsec_token 已过期）"
+                )
     except Exception as e:
         error = f"打开笔记页失败: {e!r}"
 
@@ -889,9 +1240,7 @@ async def fetch_creator_published(mgr: BrowserManager, identity: Identity,
                     break
             final_url = page.url
         if not collected:
-            print(
-                f"[xhs_creator_published] collected=0 "
-                f"final_url={final_url} api_seen={api_seen[:8]}")
+            _log.debug("小红书创作者中心作品为空: final_url=%s api_seen=%s", final_url, api_seen[:8])
     except Exception as e:
         error = f"打开创作平台失败: {e!r}"
     return list(collected.values()), error
@@ -994,9 +1343,219 @@ async def fetch_xhs_self_profile(mgr: BrowserManager, identity: Identity,
         elif not error:
             error = ("no_user_me_xhr" if not user_me_seen
                      else "user/me 无有效用户字段")
-        print(f"[xhs_self_profile] 未拿到资料; err={error}; final_url={final_url}; login_btn={has_login_btn}; "
-              f"guest={me_data.get('guest')}; me={'有' if me_data else '无'}; "
-              f"other={'有' if other_data else '无'}; state_user={'有' if state_user else '无'}; "
-              f"api_seen({len(api_seen)})={api_seen[:25]}")
+        _log.warning(
+            "小红书本人资料未获取: err=%s final_url=%s login_btn=%s guest=%s",
+            error, final_url, has_login_btn, me_data.get("guest"),
+        )
+        _log.debug("小红书本人资料 api_seen(%d)=%s", len(api_seen), api_seen[:25])
         return ({} if logged_out else result), error
     return result, error
+
+
+async def fetch_xhs_creator_profile(
+    mgr: BrowserManager, identity: Identity, timeout_ms: int = 15000,
+) -> Tuple[dict, str]:
+    """在账号浏览器内打开创作者中心首页验证创作者登录态并提取资料，避免混用裸 HTTP。"""
+    creator_data: dict = {}
+    error = ""
+    logged_out = False
+    page_failure = ""
+
+    async def on_response(resp):
+        url = resp.url
+        if "creator.xiaohongshu.com" not in url:
+            return
+        if not any(path in url for path in (
+            "/api/galaxy/user/info",
+            "/api/galaxy/creator/home/personal_info",
+            "/api/galaxy/creator/note/user/posted",
+        )):
+            return
+        try:
+            body = await resp.json()
+            if isinstance(body, dict) and body.get("code") in (-100, -101, -104, 401):
+                return
+            data = body.get("data") if isinstance(body, dict) else None
+            if isinstance(data, dict):
+                for key in ("user_id", "userId", "red_id", "redId", "nickname",
+                            "nick_name", "nickName", "name", "avatar", "head_img",
+                            "fans_count", "fansCount", "note_count", "noteCount"):
+                    if data.get(key) not in (None, ""):
+                        creator_data[key] = data[key]
+                creator_data.setdefault("_creator_ok", True)
+        except Exception:
+            pass
+
+    try:
+        async with _visible_page_scope(mgr, identity, False) as page:
+            page.on("response", on_response)
+            responses = _ResponseInbox(
+                page,
+                lambda r: (
+                    "creator.xiaohongshu.com" in r.url
+                    and any(p in r.url for p in (
+                        "/api/galaxy/user/info",
+                        "/api/galaxy/creator/home/personal_info",
+                    ))
+                    and r.status == 200
+                ),
+            )
+            await page.goto(
+                "https://creator.xiaohongshu.com/new/home",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            await responses.wait(timeout_ms, on_response)
+            final_url = str(page.url or "").lower()
+            if "/login" in final_url or "passport" in final_url:
+                logged_out = True
+            else:
+                page_failure = await _xhs_page_failure(page)
+                if not page_failure and "creator.xiaohongshu.com" in final_url:
+                    creator_data.setdefault("_creator_ok", True)
+    except Exception as exc:
+        error = f"{exc!r}"
+
+    if logged_out:
+        return {}, "logged_out"
+    if page_failure:
+        return {}, page_failure
+    if not creator_data:
+        return {}, error or "未获取到创作者中心登录态"
+    normalized = {
+        "user_id": str(creator_data.get("user_id") or creator_data.get("userId") or ""),
+        "red_id": str(creator_data.get("red_id") or creator_data.get("redId") or ""),
+        "nickname": str(
+            creator_data.get("nickname")
+            or creator_data.get("nick_name")
+            or creator_data.get("nickName")
+            or creator_data.get("name")
+            or ""
+        ),
+        "images": str(creator_data.get("avatar") or creator_data.get("head_img") or ""),
+        "ok": 1,
+    }
+    return normalized, ""
+
+
+async def fetch_xhs_home_feed(
+    mgr: BrowserManager,
+    identity: Identity,
+    *,
+    max_results: int = 15,
+    max_scrolls: int = 3,
+    settle_ms: int = 2600,
+    keep_context: bool = False,
+) -> Tuple[List[dict], str]:
+    """在置底可见隔离浏览器中打开小红书发现页(/explore)拦截 homefeed 个性化推荐流。
+
+    严格低频翻页 + 拟人停留，不逐条点进详情，完整保留卡片 xsec_token 与 xsec_source。
+    """
+    limit = max(1, min(30, int(max_results or 15)))
+    rounds = max(1, min(4, int(max_scrolls or 3)))
+    collected: Dict[str, dict] = {}
+    error = ""
+    page_failure = ""
+    logged_out = False
+
+    def _ingest_items(items) -> None:
+        if not isinstance(items, list):
+            return
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            model_type = it.get("model_type") or it.get("modelType")
+            if model_type not in (None, "", "note", "normal", "video"):
+                continue
+            card = it.get("note_card") or it.get("noteCard") or it
+            nid = str(
+                it.get("id")
+                or (card.get("note_id") if isinstance(card, dict) else "")
+                or (card.get("id") if isinstance(card, dict) else "")
+                or ""
+            ).strip()
+            if nid and nid not in collected:
+                collected[nid] = it
+
+    async def on_response(resp):
+        nonlocal logged_out, page_failure
+        url = str(resp.url or "")
+        if "xiaohongshu.com" not in url:
+            return
+        if "/api/sns/web/v1/homefeed" not in url:
+            return
+        if resp.status in (401,):
+            logged_out = True
+            return
+        if resp.status in (406, 461, 471, 429):
+            page_failure = f"http_{resp.status}:小红书推荐流触发安全验证/风控"
+            return
+        try:
+            body = await resp.json()
+        except Exception:
+            return
+        if not isinstance(body, dict):
+            return
+        code = body.get("code")
+        if code in (-100, -101, 10001):
+            logged_out = True
+            return
+        if code in (300011, 300012, 300013, 300015, 300031, -510001):
+            page_failure = f"xhs_risk_code={code}:{body.get('msg') or '触发小红书风控'}"
+            return
+        data = body.get("data") or {}
+        if isinstance(data, dict):
+            _ingest_items(data.get("items"))
+
+    try:
+        async with _visible_page_scope(mgr, identity, keep_context) as page:
+            page.on("response", on_response)
+            inbox = _ResponseInbox(
+                page,
+                lambda r: "/api/sns/web/v1/homefeed" in str(r.url or "") and r.status == 200,
+            )
+            await page.goto(f"{_BASE}/explore", wait_until="domcontentloaded", timeout=30000)
+            await inbox.wait(max(3500, min(10000, settle_ms * 2)), on_response)
+            await mgr.xhs_interaction.pause(1.5, 2.8)
+
+            # 首屏有时通过 SSR __INITIAL_STATE__.feed.feeds 注入，作为接口拦截补充
+            if len(collected) < limit:
+                try:
+                    ssr_feeds = await page.evaluate(
+                        """() => {
+                            const st = window.__INITIAL_STATE__;
+                            const feeds = st && st.feed && st.feed.feeds;
+                            if (!feeds) return [];
+                            const raw = feeds._rawValue || feeds.value || feeds;
+                            return Array.isArray(raw) ? raw.slice(0, 40) : [];
+                        }"""
+                    )
+                    _ingest_items(_decamel(ssr_feeds))
+                except Exception:
+                    pass
+
+            page_failure = page_failure or await _xhs_page_failure(page)
+            stagnant = 0
+            for _ in range(rounds):
+                if page_failure or logged_out or len(collected) >= limit:
+                    break
+                before = len(collected)
+                await mgr.xhs_interaction.scroll_step(page, distance=920)
+                await mgr.xhs_interaction.pause(2.6, 5.2)
+                page_failure = page_failure or await _xhs_page_failure(page)
+                if len(collected) == before:
+                    stagnant += 1
+                    if stagnant >= 2:
+                        break
+                else:
+                    stagnant = 0
+    except Exception as exc:
+        error = f"打开小红书发现页失败: {exc!r}"
+
+    if logged_out and not collected:
+        return [], "logged_out:小红书登录态已失效，请重新扫码登录"
+    if page_failure:
+        return list(collected.values())[:limit], page_failure
+    if not collected:
+        return [], error or "未拦截到小红书首页推荐流（可能未登录或触发验证）"
+    return list(collected.values())[:limit], ""

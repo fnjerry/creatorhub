@@ -1,13 +1,14 @@
-"""小红书创作平台「API 直发」客户端(参考 Spider_XHS-master/apis/xhs_creator_apis.py)。
+"""小红书创作平台「API 直发」客户端。
 流程:获取上传凭证 -> PUT 文件到 ros-upload(COS 签名)-> (视频)轮询转码 -> POST 发布笔记。
 同步实现(curl_cffi.Session + execjs 签名 + Pillow/FFmpeg 媒体处理),由引擎用线程调度。
-走 curl_cffi 的 impersonate 复刻 Chrome TLS 指纹(发布是写操作,风控更严)。
+走 curl_cffi 的 impersonate 对齐浏览器 TLS 握手指纹(发布是写操作,风控更严)。
 """
 from __future__ import annotations
 
 import json
 import io
 import os
+import random
 import re
 import tempfile
 import threading
@@ -20,6 +21,8 @@ from curl_cffi.curl import CURL_READFUNC_ABORT
 from curl_cffi.requests import Session
 
 from . import creator_sign as sign
+from .client import _apply_set_cookie_to_map, _coherent_direct_headers
+from .cookies import cookie_str_from_state, extract_b1_from_state, extract_sign_meta_from_state
 from .deadline import remaining_seconds
 from .media import (COPY_CHUNK_BYTES, MediaFile, media_size, validate_media_count,
                     validate_media_size)
@@ -31,8 +34,11 @@ CREATOR_URL = "https://creator.xiaohongshu.com"
 UPLOAD_URL = "https://ros-upload.xiaohongshu.com"
 EDITH_URL = "https://edith.xiaohongshu.com"
 WEB_URL = "https://www.xiaohongshu.com"
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0")
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+)
+_UA = _DEFAULT_UA
 TRANSCODE_MAX_RETRIES = 20
 TRANSCODE_RETRY_DELAY = 3
 MAX_IMAGE_PIXELS = 50_000_000
@@ -95,36 +101,83 @@ def _upload_fields(payload, xt) -> tuple[str, str, str, str]:
     return origin, segments[-1], token, ";".join(times)
 
 
-def _common_headers() -> dict:
+def _common_headers(user_agent: str = "", impersonate: str = "") -> dict:
+    eff_ua = str(user_agent or "").strip() or _DEFAULT_UA
+    eff_imp = impersonate or impersonate_for_ua(eff_ua)
+    coherent = _coherent_direct_headers(eff_ua, eff_imp)
     return {
-        "user-agent": _UA, "accept": "application/json, text/plain, */*",
+        "accept": "application/json, text/plain, */*",
         "content-type": "application/json;charset=UTF-8",
         "origin": CREATOR_URL, "referer": f"{CREATOR_URL}/",
         "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty",
         "accept-language": "zh-CN,zh;q=0.9",
+        **coherent,
     }
 
 
 class XhsCreatorApi:
     def __init__(self, cookie_str: str, timeout: float = 30.0, proxy: str = "", *,
+                 user_agent: str = "", b1: str = "", storage_state: str = "",
                  cancel_event: threading.Event | None = None, deadline: float | None = None):
         self._cancel_event = cancel_event
         self._deadline = deadline
-        self.cookies = sign.trans_cookies(cookie_str)
+        self.storage_state = storage_state or ""
+        effective_cookie_str = cookie_str or (
+            cookie_str_from_state(self.storage_state) if self.storage_state else ""
+        )
+        self.cookies = sign.trans_cookies(effective_cookie_str)
         if not self.cookies.get("a1"):
             raise XhsPublishError("登录态缺少 a1,请重新扫码登录该小红书账号",
                                   category="auth", signal="auth_expired")
         self.a1 = self.cookies["a1"]
-        from ...browser.manager import normalize_proxy
-        p = normalize_proxy(proxy) or None
+        raw_ua = str(user_agent or "").strip() or _DEFAULT_UA
+        self.impersonate = impersonate_for_ua(raw_ua)
+        self._coherent_headers = _coherent_direct_headers(raw_ua, self.impersonate)
+        self.user_agent = self._coherent_headers["user-agent"]
+        sign_meta = extract_sign_meta_from_state(self.storage_state)
+        self._dsl_pair = str(sign_meta.get("dsllt") or "").strip()
+        raw_sc = sign_meta.get("sc")
+        self._sign_count = int(raw_sc) if isinstance(raw_sc, int) and raw_sc >= 0 else 0
+        self.b1 = (
+            str(b1 or "").strip()
+            or str(sign_meta.get("b1") or "").strip()
+            or sign.synthesize_xhs_b1(
+                self.a1, user_agent=self.user_agent, cookies=self.cookies
+            )
+        )
+        from ...netfp import curl_proxies
         self._session_cls = Session
         self._session_options = {
-            "timeout": timeout, "impersonate": impersonate_for_ua(_UA),
-            "proxies": {"http": p, "https": p} if p else None,
-            "discard_cookies": True, "allow_redirects": False,
+            "timeout": timeout,
+            "impersonate": self.impersonate,
+            "proxies": curl_proxies(proxy),
+            "discard_cookies": True,
+            "allow_redirects": False,
+            "trust_env": False,
         }
         self._upload_cli = None
         self.cli = self._session_cls(**self._session_options)
+        self._captured_set_cookies: List[Tuple[str, str]] = []
+
+    def _next_sign_count(self) -> int:
+        val = self._sign_count
+        self._sign_count += 1
+        return val
+
+    def _headers(self, *, include_content_type: bool = True, same_origin: bool = False) -> dict:
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "origin": CREATOR_URL,
+            "referer": f"{CREATOR_URL}/",
+            "sec-fetch-site": "same-origin" if same_origin else "same-site",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
+            "accept-language": "zh-CN,zh;q=0.9",
+            **self._coherent_headers,
+        }
+        if include_content_type:
+            headers["content-type"] = "application/json;charset=UTF-8"
+        return headers
 
     def close(self):
         for client in (self._upload_cli, self.cli):
@@ -147,7 +200,31 @@ class XhsCreatorApi:
             self._check_cancelled()
             raise
         self._check_cancelled()
+        if client is self.cli:
+            try:
+                from ...services.session_keepalive import extract_set_cookie_lines
+                for line in extract_set_cookie_lines(response):
+                    self._captured_set_cookies.append((url, line))
+                    _apply_set_cookie_to_map(self.cookies, line)
+            except Exception:
+                pass
         return response
+
+    def export_refreshed_state(
+        self,
+        base_state: str | None = None,
+    ) -> Tuple[Optional[dict], bool]:
+        """将创作者接口响应捕获的 Set-Cookie 合并回 creator_storage_state。"""
+        if not self._captured_set_cookies:
+            return None, False
+        from ...services.session_keepalive import merge_set_cookies_into_state
+        return merge_set_cookies_into_state(
+            base_state if base_state is not None else self.storage_state,
+            self._captured_set_cookies,
+            platform="xhs",
+            url=CREATOR_URL + "/",
+            scope="creator",
+        )
 
     def _request(self, method: str, url: str, **kwargs):
         return self._send(self.cli, method, url, **kwargs)
@@ -219,8 +296,11 @@ class XhsCreatorApi:
         params = {"biz_name": "spectrum", "scene": media_type, "file_count": "1",
                   "version": "1", "source": "web"}
         spliced = sign.splice_str(api, params)
-        h = _common_headers()
-        h.update(sign.generate_xsc(self.a1, spliced))
+        h = self._headers(include_content_type=False, same_origin=True)
+        h.update(sign.generate_xsc(
+            self.a1, spliced, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        ))
         r = self._request("get", CREATOR_URL + spliced, headers=h, cookies=self.cookies)
         j = parse_response(r)
         return j, h["x-t"]
@@ -247,7 +327,7 @@ class XhsCreatorApi:
         signature = sign.cos_signature(message, file_id, file_size, host_only)
         headers = {
             "accept": "*/*", "origin": CREATOR_URL, "referer": f"{CREATOR_URL}/",
-            "user-agent": _UA, "content-type": "",
+            **self._coherent_headers, "content-type": "",
             "authorization": (f"q-sign-algorithm=sha1&q-ak=null&q-sign-time={message}"
                               f"&q-key-time={message}&q-header-list=content-length;host"
                               f"&q-url-param-list=&q-signature={signature}"),
@@ -268,8 +348,11 @@ class XhsCreatorApi:
         api = "/web_api/sns/capa/postgw/query_transcode"
         params = {"video_id": str(video_id), "need_transcode": "false", "resource_type": "0"}
         spliced = sign.splice_str(api, params)
-        h = _common_headers()
-        h.update(sign.generate_xsc(self.a1, spliced))
+        h = self._headers(include_content_type=False)
+        h.update(sign.generate_xsc(
+            self.a1, spliced, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        ))
         r = self._request("get", EDITH_URL + spliced, headers=h, cookies=self.cookies)
         return parse_response(r)
 
@@ -278,8 +361,11 @@ class XhsCreatorApi:
         data = {"keyword": keyword,
                 "suggest_topic_request": {"title": "", "desc": f"#{keyword}"},
                 "page": {"page_size": 20, "page": 1}}
-        h = _common_headers()
-        h.update(sign.generate_xsc(self.a1, api, data))
+        h = self._headers(include_content_type=True)
+        h.update(sign.generate_xsc(
+            self.a1, api, data, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        ))
         body = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         r = self._request("post", EDITH_URL + api, headers=h, data=body.encode("utf-8"),
                           cookies=self.cookies)
@@ -294,6 +380,7 @@ class XhsCreatorApi:
     def post_note(self, *, media_type: str, title: str, desc: str,
                   image_files: Optional[List[bytes | MediaFile]] = None,
                   video_file: Optional[bytes | MediaFile] = None,
+                  cover_file: Optional[bytes | MediaFile] = None,
                   topics: Optional[List[str]] = None,
                   post_time_ms: Optional[int] = None,
                   privacy_type: int = 0, on_submit=None) -> Tuple[bool, str, dict]:
@@ -324,9 +411,11 @@ class XhsCreatorApi:
         if media_type == "video":
             if not video_file:
                 raise XhsPublishError("缺少视频文件")
-            cover, metadata = _video_cover_and_meta(video_file)
+            auto_cover, metadata = _video_cover_and_meta(video_file)
+            use_custom_cover = bool(cover_file)
+            cover_blob = cover_file if use_custom_cover else auto_cover
             file_info = self.upload_media(video_file, "video")
-            cover_info = self.upload_media(cover, "image")
+            cover_info = self.upload_media(cover_blob, "image")
             ready = False
             for attempt in range(TRANSCODE_MAX_RETRIES):
                 res = self.query_transcode(file_info["video_id"])
@@ -348,7 +437,8 @@ class XhsCreatorApi:
             if not ready:
                 raise XhsPublishError("视频转码超时")
             data = _video_note_data(title, desc, post_time_ms, post_loc,
-                                    privacy_type, file_info, cover_info, metadata)
+                                    privacy_type, file_info, cover_info, metadata,
+                                    custom_cover=use_custom_cover)
         else:
             if not image_files:
                 raise XhsPublishError("缺少图片文件")
@@ -357,19 +447,24 @@ class XhsCreatorApi:
                                     privacy_type, infos)
 
         for topic in (topics or []):
-            t = self.get_topic(topic)
+            clean = str(topic or "").strip().lstrip("#").strip()
+            if not clean:
+                continue
+            t = self.get_topic(clean)
             if t:
                 data["common"]["hash_tag"].append(
                     {"id": t["id"], "link": t["link"], "name": t["name"], "type": "topic"})
                 data["common"]["desc"] += f" #{t['name']}[话题]# "
+            elif f"#{clean}" not in data["common"]["desc"]:
+                data["common"]["desc"] = f"{data['common']['desc']} #{clean}".strip()
 
         body = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
-        xs, xt, xs_common = sign.generate_xs_xs_common(self.a1, post_api, body)
+        xs, xt, xs_common = sign.generate_xs_xs_common(
+            self.a1, post_api, body, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        )
         h = {
-            "user-agent": _UA, "accept": "application/json, text/plain, */*",
-            "content-type": "application/json", "origin": CREATOR_URL,
-            "referer": f"{CREATOR_URL}/", "sec-fetch-site": "same-site",
-            "sec-fetch-mode": "cors", "sec-fetch-dest": "empty",
+            **self._headers(include_content_type=True),
             "x-s": xs, "x-t": str(xt), "x-s-common": xs_common,
             "x-b3-traceid": sign.gen_b3_traceid(), "x-xray-traceid": sign.gen_xray_traceid(),
             "x-rap-param": sign.generate_x_rap_param(post_api, body),
@@ -390,9 +485,11 @@ class XhsCreatorApi:
     def my_info(self, *, detailed: bool = False):
         """创作平台「我的信息」；详细模式额外返回未裁剪的响应。"""
         api = "/api/galaxy/user/info"
-        h = _common_headers()
-        h["sec-fetch-site"] = "same-origin"
-        h.update(sign.generate_xsc(self.a1, api))
+        h = self._headers(include_content_type=False, same_origin=True)
+        h.update(sign.generate_xsc(
+            self.a1, api, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        ))
         r = self._request("get", CREATOR_URL + api, headers=h, cookies=self.cookies)
         j = parse_response(r)
         result = True, (j.get("data") or {})
@@ -402,8 +499,11 @@ class XhsCreatorApi:
         """轻量校验创作者登录态；详细模式额外返回未裁剪的响应。"""
         api = "/api/galaxy/creator/note/user/posted"
         spliced = sign.splice_str(api, {"tab": "0"})
-        h = _common_headers()
-        h.update(sign.generate_xsc(self.a1, spliced))
+        h = self._headers(include_content_type=False, same_origin=True)
+        h.update(sign.generate_xsc(
+            self.a1, spliced, b1=self.b1, user_agent=self.user_agent,
+            sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+        ))
         r = self._request("get", CREATOR_URL + spliced, headers=h, cookies=self.cookies)
         j = parse_response(r)
         result = True, (j.get("msg") or "")
@@ -414,12 +514,17 @@ class XhsCreatorApi:
         notes, page = [], None
         api = "/api/galaxy/creator/note/user/posted"
         for i in range(30):
+            if i > 0:
+                time.sleep(random.uniform(0.9, 1.8))
             params = {"tab": "0"}
             if page:
                 params["page"] = str(page)
             spliced = sign.splice_str(api, params)
-            h = _common_headers()
-            h.update(sign.generate_xsc(self.a1, spliced))
+            h = self._headers(include_content_type=False, same_origin=True)
+            h.update(sign.generate_xsc(
+                self.a1, spliced, b1=self.b1, user_agent=self.user_agent,
+                sign_count=self._next_sign_count(), dsl_pair=self._dsl_pair,
+            ))
             r = self._request("get", CREATOR_URL + spliced, headers=h, cookies=self.cookies)
             j = parse_response(r)
             d = j.get("data") or {}
@@ -498,15 +603,18 @@ def _video_cover_and_meta(video: bytes | MediaFile):
             os.remove(tmp)
 
 
-# ── 发布数据体(逐字段对齐 Spider_XHS)──
+# ── 发布数据体组装 ──
 def _biz_binds(post_time_ms):
     if post_time_ms is None:
         return ('{"version":1,"noteId":0,"bizType":0,"noteOrderBind":{},"notePostTiming":{},'
                 '"noteCollectionBind":{"id":""},"noteSketchCollectionBind":{"id":""},'
                 '"coProduceBind":{"enable":true},"noteCopyBind":{"copyable":true},'
                 '"interactionPermissionBind":{"commentPermission":0},"optionRelationList":[]}')
-    return ('{"version":1,"noteId":0,"bizType":13,"noteOrderBind":{},"notePostTiming":'
-            f'{{"postTime":"{post_time_ms}"}},"noteCollectionBind":{{"id":""}}}}')
+    return (
+        f'{{"version":1,"noteId":0,"bizType":13,"noteOrderBind":{{}},'
+        f'"notePostTiming":{{"postTime":"{post_time_ms}"}},'
+        f'"noteCollectionBind":{{"id":""}}}}'
+    )
 
 
 _SOURCE = '{"type":"web","ids":"","extraInfo":"{\\"subType\\":\\"official\\",\\"systemId\\":\\"web\\"}"}'
@@ -538,7 +646,7 @@ def _image_note_data(title, desc, post_time_ms, post_loc, privacy_type, file_inf
 
 
 def _video_note_data(title, desc, post_time_ms, post_loc, privacy_type,
-                     fi, cover, metadata):
+                     fi, cover, metadata, *, custom_cover: bool = False):
     vm = metadata["video"]
     am = metadata["audio"]
     dur_s = round((vm.get("duration") or 0) / 1000, 3)
@@ -561,7 +669,7 @@ def _video_note_data(title, desc, post_time_ms, post_loc, privacy_type,
             "cover": {"fileid": cov_fid, "file_id": cov_fid,
                       "height": cover.get("height") or vm.get("height") or 0,
                       "width": cover.get("width") or vm.get("width") or 0,
-                      "frame": {"ts": 0, "is_user_select": False, "is_upload": False},
+                      "frame": {"ts": 0, "is_user_select": bool(custom_cover), "is_upload": bool(custom_cover)},
                       "stickers": {"version": 2, "neptune": []}, "fonts": [],
                       "extra_info_json": "{}"},
             "chapters": [], "chapter_sync_text": False,

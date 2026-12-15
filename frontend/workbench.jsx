@@ -3,8 +3,18 @@ import { createRoot } from "react-dom/client";
 import { createPortal, flushSync } from "react-dom";
 import { Sheet, ActionMenu, Tabs, Icon } from "./ui/primitives";
 import { installMotion, reveal, selectionMarker } from "./ui/motion";
-import { Onboarding } from "./onboarding";
+import { AnnouncementCenter } from "./announcements";
 import { AgentAssistant } from "./agent";
+import { MatrixOverviewCommand } from "./matrix/overview-command";
+import { AccountMatrixCenter } from "./matrix/account-matrix";
+import { MediaHubGallery } from "./matrix/media-hub";
+import { VideoRemixStudio } from "./matrix/remix-studio";
+import { RemixSettingsPage } from "./matrix/remix-setup-modal";
+import { HubMatrixDashboard } from "./matrix/hub-matrix";
+import { WorkGrowthMonitor } from "./matrix/growth-monitor";
+import { FeedCollectionsCenter } from "./matrix/feed-collections";
+import { MatrixBatchPublisher } from "./matrix/matrix-publish";
+import { PF_MAP } from "./matrix/constants";
 
 const $ = id => document.getElementById(id);
 const bridge = window.CreatorHubBridge;
@@ -25,16 +35,15 @@ document.querySelectorAll("main > [data-panel]").forEach(panel => {
 });
 
 const composerSpecs = {
-  monitors: ["t-url", "新建作品监控", "粘贴目标，选择账号与采集策略。"],
-  collections: ["col-keywords", "新建作品采集", "设置来源与采集上限，提交后在列表查看进度。"],
-  comments: ["w-url", "新建评论监控", "选择作品或账号，持续收集评论。"],
-  danmaku: ["d-w-url", "新建弹幕监控", "保留弹幕时间点，分别设置来源与采集范围。"],
+  monitors: ["t-url", "新建主页作品监控", "定期检查主页更新，发现新作品时可自动下载。"],
+  collections: ["col-keywords", "新建关键词采集", "按关键词查找作品，可同时采集评论或下载媒体。"],
+  comments: ["w-url", "新建评论监控", "粘贴单条作品或创作者主页链接，将自动识别对象类型并持续收集评论。"],
+  danmaku: ["d-w-url", "新建弹幕监控", "粘贴视频或账号主页链接，自动识别对象类型并保留视频时间点弹幕。"],
   autocomment: ["ac-templates", "新建评论规则", "规则默认关闭，先试跑、检查文案，再手动启用。"],
-  notifications: ["n-name", "添加通知渠道", "配置推送渠道，添加后可发送测试通知。"],
+  notifications: ["n-name", "添加通知渠道", "配置飞书、钉钉、Bark 或 Telegram，支持按事件订阅与发送前连通性测试。"],
 };
 const composerTitle = (key, platform) => key === "collections"
-  ? platform === "shipinhao" ? "新建视频号本账号作品采集"
-    : `新建${({ douyin: "抖音", xhs: "小红书", kuaishou: "快手" })[platform] || "平台"}关键词采集`
+  ? `新建${PF_MAP[platform]?.name || "平台"}关键词采集`
   : composerSpecs[key]?.[1] || "新建任务";
 // Notifications previously mixed configuration and saved objects in one card.
 const notificationCard = $("n-name").closest(".card");
@@ -43,6 +52,7 @@ notificationForm.className = "card";
 while (notificationCard.firstElementChild && !notificationCard.firstElementChild.classList.contains("section-divider")) {
   notificationForm.append(notificationCard.firstElementChild);
 }
+notificationCard.querySelector(":scope > .section-divider")?.remove();
 notificationCard.prepend(notificationForm);
 const composers = Object.fromEntries(Object.entries(composerSpecs).map(([key, [field, title, description]]) => {
   const node = $(field).closest(".card");
@@ -51,13 +61,12 @@ const composers = Object.fromEntries(Object.entries(composerSpecs).map(([key, [f
   return [key, { key, field, title, description, node }];
 }));
 // Ask for target/account/execution first; optional filing metadata comes later.
-for (const key of ["monitors", "comments", "danmaku"]) {
+for (const key of ["comments", "danmaku"]) {
   const node = composers[key].node, stack = node.querySelector(".stack");
   const optional = [node.querySelector(".meta-fields")].filter(Boolean);
-  if (key === "monitors") optional.unshift($("t-dir").closest(".form-field") || $("t-dir").parentElement);
   if (!stack || !optional.length) continue;
   const details = document.createElement("details"); details.className = "collection-advanced wb-optional";
-  const summary = document.createElement("summary"); summary.textContent = key === "monitors" ? "备注、分组与存储位置（可选）" : "备注、分组与标签（可选）";
+  const summary = document.createElement("summary"); summary.textContent = "备注、分组与标签（可选）";
   const body = document.createElement("div"); body.className = "collection-advanced-body stack";
   body.append(...optional); details.append(summary, body);
   const before = [...stack.children].find(el => el.matches("details,.form-actions"));
@@ -66,14 +75,16 @@ for (const key of ["monitors", "comments", "danmaku"]) {
 
 // Configuration is progressively disclosed; the search/record tools stay first.
 const groupSpecs = {
-  accounts: [["accounts", "账号列表"], ["inbox", "聚合私信", ["douyin", "xhs", "kuaishou"]], ["runtime", "浏览器内核"], ["proxies", "代理池"]],
-  settings: [["appearance", "外观与体验"], ["downloads", "下载设置"], ["ai", "AI 文案"], ["engine", "采集与运行"]],
+  accounts: [["accounts", "账号矩阵"], ["runtime", "浏览器内核"], ["adspower", "AdsPower"], ["proxies", "代理池"]],
+  settings: [["appearance", "外观与体验"], ["downloads", "下载设置"], ["ai", "AI 文案"], ["transcript", "文案提取"], ["remix", "视频二创"], ["engine", "采集与运行"], ["douyin-cli", "抖音官方 CLI"], ["channels", "视频号微信通道"], ["diagnostics", "日志与诊断"]],
   monitors: [["targets", "监控目标"], ["records", "作品记录"]],
   comments: [["targets", "监控目标"], ["records", "评论记录"]],
   danmaku: [["targets", "监控目标"], ["records", "弹幕记录"]],
   autocomment: [["rules", "评论规则"], ["tasks", "任务与审核"]],
-  publish: [["editor", "撰写内容"], ["records", "发布记录"], ["published", "已发布作品", ["xhs"]]],
+  publish: [["editor", "单号精细发布", null, true], ["matrix", "矩阵多号群发", null, false, "同平台多号群发"], ["records", "发布记录"], ["published", "已发布作品", ["xhs", "rednote"], true]],
+  notifications: [["channels", "通知渠道"], ["history", "推送记录"], ["webhooks", "Webhook 订阅"]],
   "risk-control": [["status", "账号状态"], ["rules", "风控规则"]],
+  "youtube-tools": [["yt-interact", "互动操作"], ["yt-watch", "真实观看"], ["yt-warmup", "关键词养号"], ["yt-discover", "发现与多频道"]],
 };
 const groups = Object.entries(groupSpecs).map(([key, spec]) => {
   const panel = panels.get(key);
@@ -83,8 +94,8 @@ const groups = Object.entries(groupSpecs).map(([key, spec]) => {
   panel.prepend(target);
   // Match stable section keys, not card positions: inserting a card must never
   // put its content under another tab's label.
-  const items = spec.map(([value, label, platforms]) => ({
-    value, label, platforms, node: nodes.find(node => node.dataset.section === value),
+  const items = spec.map(([value, label, platforms, singlePfOnly, singleLabel]) => ({
+    value, label, singleLabel: singleLabel || "", platforms, singlePfOnly: !!singlePfOnly, node: nodes.find(node => node.dataset.section === value),
   })).filter(x => x.node);
   items.forEach(item => parking.append(item.node));
   // Risk counts belong with status, not above every configuration view.
@@ -107,11 +118,20 @@ overviewTarget.id = "workbench-attention";
 panels.get("overview").prepend(overviewTarget);
 const previewTarget = document.createElement("aside");
 previewTarget.className = "wb-publish-preview";
-const publishNode = groups.find(g => g.key === "publish").items[0].node;
+const publishNode = groups.find(g => g.key === "publish").items.find(i => i.value === "editor").node;
 const editorLayout = document.createElement("div");
 editorLayout.className = "wb-publish-layout";
 editorLayout.append(publishNode.querySelector(".stack"), previewTarget);
 publishNode.append(editorLayout);
+const accountMatrixTarget = $("wb-account-matrix-root");
+const agentPageTarget = $("wb-agent-page-root");
+const mediaHubTarget = $("wb-media-hub-root");
+const remixStudioTarget = $("wb-remix-studio-root");
+const remixSettingsTarget = $("wb-remix-settings-root");
+const hubMatrixTarget = $("wb-hub-matrix-root");
+const growthMonitorTarget = $("wb-growth-monitor-root");
+const feedCollectionsTarget = $("wb-feed-collections-root");
+const matrixPublishTarget = $("wb-matrix-publish-root");
 
 // Existing account actions stay authoritative, including platform conditions.
 const accountToolbar = document.createElement("div");
@@ -137,17 +157,18 @@ accountEmpty.querySelector("button").onclick = () => { $("wb-account-search").va
 // Local lookup explicitly searches loaded records, not an implied API-wide search.
 for (const [id, key, label, selector] of [
   ["collection-job-table", "collection", "关键词、任务状态", ".collection-task"],
-  ["pub-table", "publish", "发布标题、状态", "tr:not(:has([colspan]))"],
   ["ac-rule-table", "rule", "评论规则、目标", "tr:not(:has([colspan]))"],
   ["n-table", "channel", "通知渠道、类型", "tbody tr:not(:has([colspan]))"],
+  ["proxy-table", "proxy", "代理备注、地址或归属地", "tbody tr:not(:has([colspan]))"],
 ]) {
   const container = $(id);
   const target = container.closest(".table-wrap") || container;
+  const anchor = id === "collection-job-table" ? ($("collection-bulk-bar") || target) : target;
   const toolbar = document.createElement("div"); toolbar.className = "wb-list-tools";
   toolbar.innerHTML = `<label class="wb-search-field"><svg aria-hidden="true"><use href="#i-logo"/></svg><input type="search" id="wb-${key}-search" aria-label="搜索已加载的${label}" placeholder="搜索${label}"></label><span class="mut" role="status"></span>`;
   const notice = document.createElement("div"); notice.className = "empty"; notice.hidden = true;
   notice.innerHTML = `<b>没有匹配的记录</b><span>试试其他关键词，或清除搜索条件。</span><button type="button" class="ghost sm">清除搜索</button>`;
-  target.before(toolbar); target.after(notice);
+  anchor.before(toolbar); target.after(notice);
   const input = toolbar.querySelector("input"), count = toolbar.querySelector("[role=status]");
   const filter = () => {
     const query = input.value.trim().toLocaleLowerCase();
@@ -156,6 +177,7 @@ for (const [id, key, label, selector] of [
     const visible = items.filter(item => !item.hidden).length;
     count.textContent = query ? `${visible} / ${items.length} 条已加载记录` : "";
     notice.hidden = !items.length || visible > 0;
+    if (key === "collection") globalThis.updateCollectionSelBar?.();
   };
   input.addEventListener("input", filter);
   notice.querySelector("button").onclick = () => { input.value = ""; filter(); input.focus(); };
@@ -171,20 +193,32 @@ function NodeHost({ node, className = "" }) {
   return <div className={className} ref={ref} />;
 }
 const tabSetters = new Map();
-function SectionTabs({ group, platform }) {
-  const [value, setValue] = useState(group.items[0].value);
-  const root = useRef(null), list = useRef(null), previous = useRef(value);
-  const visible = group.items.filter(item => !item.node.hidden && (!item.platforms || item.platforms.includes(platform)));
+function SectionTabs({ group, platform, globalMode }) {
+  const visible = group.items
+    .filter(item => (!item.singlePfOnly || !globalMode) && !item.node.hidden && (!item.platforms || item.platforms.includes(platform)))
+    .map(item => ({ ...item, label: !globalMode && item.singleLabel ? item.singleLabel : item.label }));
+  const [value, setValue] = useState(() => visible[0]?.value || group.items[0].value);
+  const root = useRef(null), list = useRef(null), previous = useRef(value), prevGlobal = useRef(globalMode);
   useLayoutEffect(() => {
     tabSetters.set(group.key, setValue);
     return () => tabSetters.delete(group.key);
   }, [group]);
-  useEffect(() => { if (!visible.some(item => item.value === value)) setValue(visible[0].value); }, [platform]);
+  useEffect(() => {
+    const modeChanged = prevGlobal.current !== globalMode;
+    prevGlobal.current = globalMode;
+    if (!visible.length) return;
+    if (!visible.some(item => item.value === value)) {
+      setValue(visible[0].value);
+    } else if (modeChanged && group.key === "publish" && !globalMode && value === "matrix") {
+      setValue(visible[0].value);
+    }
+  }, [platform, globalMode]);
   useLayoutEffect(() => selectionMarker(list.current, '[data-state="active"]', "line"), []);
   useLayoutEffect(() => {
     if (previous.current !== value) {
       const direction = group.items.findIndex(item => item.value === value) > group.items.findIndex(item => item.value === previous.current) ? 1 : -1;
       reveal(root.current?.querySelector('.wb-tabpanel:not([hidden]) > div'), "x", direction);
+      list.current?.querySelector('[data-state="active"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
       previous.current = value;
     }
   }, [value]);
@@ -256,8 +290,9 @@ function PublishPreview({ revision, contextVersion }) {
       const title = $("pub-title").value;
       const desc = $("pub-desc").value;
       if (titleBadge) {
-        titleBadge.textContent = `${title.length} / 20`;
-        titleBadge.dataset.nearLimit = title.length >= 18 ? "true" : "false";
+        const titleLimit = Number($("pub-title")?.maxLength) || 20;
+        titleBadge.textContent = `${title.length} / ${titleLimit}`;
+        titleBadge.dataset.nearLimit = title.length >= Math.max(1, titleLimit - 2) ? "true" : "false";
       }
       if (descBadge) descBadge.textContent = `${desc.length} 字`;
       setCopy({ title, desc, topics: $("pub-topics").value,
@@ -290,10 +325,10 @@ function PublishPreview({ revision, contextVersion }) {
 const readFailures = new Map();
 const latestReads = new Map();
 let readSerial = 0;
-const prefixes = { overview: ["/api/overview", "/api/stats", "/api/task-queue"], accounts: ["/api/accounts", "/api/browser-runtimes", "/api/proxies"],
+const prefixes = { overview: ["/api/overview", "/api/stats", "/api/task-queue", "/api/matrix/overview"], "media-hub": ["/api/matrix/media-hub", "/api/transcripts"], "remix-studio": ["/api/remix"], accounts: ["/api/accounts", "/api/matrix/accounts", "/api/browser-runtimes", "/api/proxies"],
   monitors: ["/api/monitors", "/api/contents"], comments: ["/api/comment-watches", "/api/comments"], danmaku: ["/api/danmaku"],
-  collections: ["/api/collections"], queue: ["/api/task-queue"], publish: ["/api/publish"], autocomment: ["/api/comment-rules", "/api/comment-tasks"],
-  settings: ["/api/settings"], notifications: ["/api/notifications"], "risk-control": ["/api/risk"], hub: ["/api/accounts", "/api/hub"] };
+  collections: ["/api/collections"], queue: ["/api/task-queue"], publish: ["/api/publish", "/api/matrix/publish-batch"], autocomment: ["/api/comment-rules", "/api/comment-tasks"],
+  settings: ["/api/settings", "/api/transcripts/settings", "/api/remix/settings", "/api/channels/protocol"], notifications: ["/api/notifications", "/api/webhooks"], "risk-control": ["/api/risk"], hub: ["/api/accounts", "/api/hub", "/api/matrix/hub-analytics"], "growth-monitor": ["/api/growth-watches"], "feed-collections": ["/api/feed-tasks", "/api/feed-works"] };
 let menuOpen = false, sheetOpen = false;
 let lastContext = context();
 const drafts = new Map();
@@ -314,7 +349,7 @@ window.CreatorHubWorkbench = {
   isDirty(id) { return $(id)?.dataset.wbEdited === "true"; },
   navigate() {
     const next = context();
-    if (lastContext.platform !== next.platform) { readFailures.clear(); $("wb-account-search").value = ""; }
+    if (lastContext.platform !== next.platform || lastContext.globalMode !== next.globalMode) { readFailures.clear(); $("wb-account-search").value = ""; }
     lastContext = next; emit("context", next);
   },
   beforeNavigate() { scrollPositions.set(`${lastContext.platform}/${lastContext.tab}`, window.scrollY); },
@@ -353,6 +388,7 @@ window.CreatorHubWorkbench = {
   previewUpdated() { emit("preview"); },
   showSection(key, value) { flushSync(() => tabSetters.get(key)?.(value)); },
   openComposer(key) { emit("composer", key); },
+  openAnnouncements() { window.dispatchEvent(new Event("creatorhub:open-announcements")); },
   collectionDetail(open) {
     const list = $("collection-job-table").closest(".card");
     if (open) savedReturnTarget = document.activeElement;
@@ -454,22 +490,30 @@ function App() {
     else document.querySelector('#workbench-actions button')?.focus({ preventScroll: true });
   });
   return <>
-    {groups.map(group => createPortal(<SectionTabs group={group} platform={ctx.platform} />, group.target, group.key))}
+    {groups.map(group => createPortal(<SectionTabs group={group} platform={ctx.platform} globalMode={ctx.globalMode} />, group.target, group.key))}
     {createPortal(<div className="wb-page-actions">
-      <Onboarding platform={ctx.platform} />
+      <AnnouncementCenter />
       <span className="wb-refresh-control">
         <button type="button" className="ghost wb-icon-button" aria-label="刷新当前页面" title="刷新当前页面" aria-busy={retrying} data-feedback={refreshFeedback === "已刷新" ? "success" : undefined} onClick={retry} disabled={retrying || !online}><Icon name={refreshFeedback === "已刷新" ? "check" : "refresh"} /></button>
         <span className="wb-refresh-feedback" role="status">{retrying ? "正在刷新…" : refreshFeedback}</span>
       </span>
-      {ctx.tab === "accounts" && <ActionMenu label="添加平台账号" triggerLabel="添加账号" heading="选择登录方式" icon="plus"
-        buttons={[...loginChoices.querySelectorAll("button")].filter(button => !button.classList.contains("hidden"))} onOpenChange={open => { menuOpen = open; }} />}
-      {composers[ctx.tab] && <button type="button" id="wb-create" onClick={() => openComposer(ctx.tab)}><Icon name="plus" />{composerTitle(ctx.tab, ctx.platform)}</button>}
-      {ctx.tab === "overview" && <button type="button" onClick={() => bridge.navigate("publish", true)}><Icon name="plus" />创作内容</button>}
+      {composers[ctx.tab] && (!ctx.globalMode || ctx.tab === "notifications") && <button type="button" id="wb-create" onClick={() => openComposer(ctx.tab)}><Icon name="plus" />{composerTitle(ctx.tab, ctx.platform)}</button>}
+      {ctx.tab === "overview" && <button type="button" onClick={() => { bridge.navigate("publish", true); setTimeout(() => window.CreatorHubWorkbench?.showSection?.("publish", ctx.globalMode ? "matrix" : "editor"), 0); }}><Icon name="send" />{ctx.globalMode ? "矩阵多号群发" : `发布 ${PF_MAP[ctx.platform]?.name || "平台"} 内容`}</button>}
+      {ctx.tab === "growth-monitor" && <button type="button" onClick={() => window.dispatchEvent(new Event("creatorhub:growth:create"))}><Icon name="plus" />新建增长监控</button>}
+      {ctx.tab === "feed-collections" && <button type="button" onClick={() => window.dispatchEvent(new Event("creatorhub:feed:create"))}><Icon name="plus" />新建推荐流任务</button>}
     </div>, actionTarget)}
     {createPortal(showConnection && <div className="wb-connection" role="status"><Icon name={!online ? "offline" : "alert"} /><span><b>{!online ? "当前离线" : "部分数据刷新失败"}</b> · 已保留输入与已加载的记录；提交前请确认连接恢复。</span>
       <button className="ghost sm" onClick={retry} disabled={!online || retrying}>{retrying ? "正在重试…" : "重新加载"}</button></div>, connectionTarget)}
-    {createPortal(<Attention summary={summary} platform={ctx.platform} />, overviewTarget)}
-    {createPortal(<AgentAssistant page={ctx} />, $("agent-root"))}
+    {createPortal(<MatrixOverviewCommand ctx={ctx} />, overviewTarget)}
+    {accountMatrixTarget && createPortal(<AccountMatrixCenter ctx={ctx} />, accountMatrixTarget)}
+    {mediaHubTarget && createPortal(<MediaHubGallery ctx={ctx} />, mediaHubTarget)}
+    {remixStudioTarget && createPortal(<VideoRemixStudio ctx={ctx} />, remixStudioTarget)}
+    {remixSettingsTarget && createPortal(<RemixSettingsPage ctx={ctx} />, remixSettingsTarget)}
+    {hubMatrixTarget && createPortal(<HubMatrixDashboard ctx={ctx} />, hubMatrixTarget)}
+    {growthMonitorTarget && createPortal(<WorkGrowthMonitor ctx={ctx} />, growthMonitorTarget)}
+    {feedCollectionsTarget && createPortal(<FeedCollectionsCenter ctx={ctx} />, feedCollectionsTarget)}
+    {matrixPublishTarget && createPortal(<MatrixBatchPublisher ctx={ctx} />, matrixPublishTarget)}
+    {createPortal(<AgentAssistant page={ctx} pageTarget={agentPageTarget} />, $("agent-root"))}
     {createPortal(<PublishPreview revision={previewVersion} contextVersion={`${ctx.platform}/${accountsVersion}`} />, previewTarget)}
     {rows.map(row => { const slot = row.querySelector("[data-account-menu]");
       return slot && createPortal(<ActionMenu label={`${row.querySelector('[data-account-detail]')?.textContent.trim()}的更多操作`}
@@ -496,7 +540,12 @@ function App() {
 
 // Mobile filters collapse independently and always report non-default criteria.
 document.querySelectorAll(".manage-toolbar").forEach((toolbar, i) => {
-  const controls = [...toolbar.children].filter(el => !el.matches('input[type="search"],.filter-count'));
+  const selbar = toolbar.querySelector('[id$="-selbar"]');
+  if (selbar) {
+    const bulkBar = document.createElement("div"); bulkBar.className = "wb-bulk-bar"; bulkBar.hidden = true;
+    bulkBar.append(selbar); toolbar.after(bulkBar);
+  }
+  const controls = [...toolbar.children].filter(el => !el.matches('input[type="search"],.filter-count,#col-result-reuse'));
   if (!controls.length) return;
   const details = document.createElement("details"); details.className = "wb-filter-details";
   const summary = document.createElement("summary"); summary.innerHTML = `<svg aria-hidden="true"><use href="#i-filter"/></svg><span>筛选与导出</span><span class="wb-filter-total"></span>`;
@@ -504,13 +553,22 @@ document.querySelectorAll(".manage-toolbar").forEach((toolbar, i) => {
   const clear = document.createElement("button"); clear.type = "button"; clear.className = "ghost sm"; clear.textContent = "重置筛选";
   const defaults = [...toolbar.querySelectorAll("select,input:not([type=search])")].map(el => [el, el.value]);
   const update = () => { const count = defaults.filter(([el, value]) => el.value !== value).length; summary.querySelector(".wb-filter-total").textContent = count ? `${count} 项` : ""; };
-  clear.onclick = () => { defaults.forEach(([el, value]) => { if (el.value === value) return; el.value = value; el._csSync?.(); el.dispatchEvent(new Event("change", { bubbles: true })); }); update(); };
+  clear.onclick = () => {
+    defaults.forEach(([el, value]) => {
+      if (el.value === value) return;
+      el.value = value; el._csSync?.();
+      if (el.tagName !== "SELECT" && el.type !== "date" && el.type !== "number") el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    update();
+  };
   body.append(...controls, clear); details.append(summary, body); toolbar.append(details);
   toolbar.addEventListener("change", update);
+  toolbar.addEventListener("input", e => { if (e.target.type !== "search") update(); });
 });
 
 // Search affordances use the same SVG as navigation, not a hard-coded bitmap.
-document.querySelectorAll('.manage-toolbar > input[type="search"],#command-search').forEach(input => {
+document.querySelectorAll('.manage-toolbar > input[type="search"],#command-search,#risk-account-search,.follow-toolbar > input[type="search"]').forEach(input => {
   const label = document.createElement("label"); label.className = "wb-search-field";
   label.innerHTML = '<svg aria-hidden="true"><use href="#i-logo"/></svg>';
   input.before(label); label.append(input);
@@ -523,7 +581,7 @@ const badgeObserver = new MutationObserver(records => records.forEach(record => 
 }));
 document.querySelectorAll(".nav-badge").forEach(badge => { badge.classList.toggle("wb-zero", badge.textContent.trim() === "0"); badgeObserver.observe(badge, { childList: true, characterData: true, subtree: true }); });
 // Stacked record rows on narrow screens keep column context and every action.
-for (const id of ["mon-table", "watch-table", "danmaku-watch-table", "queue-table", "pub-table", "ac-rule-table", "ac-task-table", "n-table", "risk-account-table"]) {
+for (const id of ["mon-table", "watch-table", "danmaku-watch-table", "queue-table", "pub-table", "ac-rule-table", "ac-task-table", "n-table", "n-history-table", "risk-account-table", "runtime-table", "proxy-table", "wh-table", "wh-event-table", "tk-user-results", "yt-search-results", "yt-channel-results", "yt-warmup-results", "following-table", "fans-table"]) {
   const node = $(id), table = node.tagName === "TABLE" ? node : node.closest("table");
   table.dataset.objectTable = "";
   const labelRows = () => {

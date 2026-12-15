@@ -17,6 +17,9 @@ export const icons = {
   cookie: "key-round", fingerprint: "fingerprint", network: "network", globe: "globe",
   alert: "circle-alert", offline: "wifi-off", chevron: "chevron-down", edit: "square-pen",
   save: "save", sparkles: "sparkles", palette: "palette", scan: "scan-line", calendar: "calendar-days", link: "link",
+  star: "star", grid: "layout-grid", layers: "layers", home: "house", upload: "upload", back: "arrow-left",
+  megaphone: "megaphone", warn: "triangle-alert", pin: "pin", rocket: "rocket",
+  trending: "trending-up", pause: "pause", activity: "activity",
 };
 
 export async function buildIcons() {

@@ -6,9 +6,11 @@ from datetime import date, datetime
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
@@ -54,21 +56,34 @@ _NUMBER = Alignment(horizontal="right", vertical="top")
 _PAGE_MARGINS = PageMargins(left=0.25, right=0.25, top=0.45, bottom=0.45, header=0.2, footer=0.2)
 
 
+_ILLEGAL_XML_RE = re.compile(
+    rf"{ILLEGAL_CHARACTERS_RE.pattern}|[\uD800-\uDFFF\uFFFE\uFFFF]"
+)
+
+
 def _value(obj: Any, name: str, default: Any = "") -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
     return getattr(obj, name, default)
 
 
+def _clean_xml_text(value: Any) -> str:
+    """Strip control and non-XML-1.0 characters rejected by openpyxl/Excel."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    return _ILLEGAL_XML_RE.sub("", text)
+
+
 def _text(value: Any) -> str:
     """Turn user-controlled text into a harmless Excel string.
 
-    A leading formula character in a description or comment must not be
-    interpreted as an Excel formula when the exported file is opened.
+    Strips illegal XML control characters before checking for a leading formula
+    character, so scraped content never crashes openpyxl or becomes a formula.
     """
-    if value is None:
-        return ""
-    result = str(value)
+    result = _clean_xml_text(value)
     if result[:1] in ("=", "+", "-", "@"):
         return "'" + result
     return result
@@ -131,7 +146,7 @@ def _local_hyperlink_formula(value: str) -> str:
     consistently.  HYPERLINK keeps the absolute path in the worksheet
     formula, which WPS supports for both files and folders.
     """
-    escaped = value.replace('"', '""')
+    escaped = _clean_xml_text(value).replace('"', '""')
     return f'=HYPERLINK("{escaped}","{escaped}")'
 
 
@@ -188,7 +203,8 @@ def _watch_record_label(row: Any, names: dict[Any, str]) -> str:
 
 def _safe_sheet_title(value: str) -> str:
     # Excel forbids these characters in worksheet titles.
-    return "".join(ch for ch in value if ch not in "[]:*?/\\")[:31] or "数据"
+    cleaned = _clean_xml_text(value)
+    return "".join(ch for ch in cleaned if ch not in "[]:*?/\\")[:31] or "数据"
 
 
 def _status_style(cell: Any, header: str, value: Any) -> None:
@@ -272,7 +288,7 @@ def _write_table(
     link_columns = link_columns or set()
 
     for col, header in enumerate(headers, 1):
-        cell = worksheet.cell(row=1, column=col, value=header)
+        cell = worksheet.cell(row=1, column=col, value=_clean_xml_text(header))
         cell.fill = _HEADER_FILL
         cell.font = _HEADER_FONT
         cell.alignment = _CENTER
@@ -332,7 +348,7 @@ def _write_table(
     worksheet.print_area = worksheet.auto_filter.ref
     worksheet.oddFooter.center.text = "&A  ·  第 &P / &N 页"
     if materialized:
-        table_name = "Table_" + "".join(ch for ch in title if ch.isalnum())
+        table_name = "Table_" + "".join(ch for ch in _clean_xml_text(title) if ch.isalnum())
         table_name = (table_name or "Table_Data")[:240]
         # Workbook table names must be unique even if a future caller uses
         # two titles that normalize to the same identifier.
@@ -369,7 +385,7 @@ def _write_module_summary(
     worksheet.sheet_format.defaultRowHeight = 22
     worksheet.merge_cells("A1:F1")
     title = worksheet["A1"]
-    title.value = report_title
+    title.value = _clean_xml_text(report_title)
     title.fill = _TITLE_FILL
     title.font = _TITLE_FONT
     title.alignment = Alignment(horizontal="left", vertical="center")
@@ -389,12 +405,16 @@ def _write_module_summary(
         ("生成时间", generated_at),
     ]
     for row, (key, value) in enumerate(metadata, 3):
-        label = worksheet.cell(row=row, column=1, value=key)
+        label = worksheet.cell(row=row, column=1, value=_clean_xml_text(key))
         label.font = _LABEL_FONT
         label.fill = _META_LABEL_FILL
         label.alignment = _CENTER
         label.border = _THIN_BORDER
-        cell = worksheet.cell(row=row, column=2, value=value)
+        cell = worksheet.cell(
+            row=row,
+            column=2,
+            value=_text(value) if isinstance(value, str) else value,
+        )
         cell.font = _BODY_FONT
         cell.alignment = _WRAP
         cell.fill = _KPI_FILL if key == "记录数" else _META_VALUE_FILL
@@ -418,7 +438,7 @@ def _write_module_summary(
     for index, (key, value) in enumerate(filters):
         row = 8 + index // 2
         column = 1 + (index % 2) * 3
-        label = worksheet.cell(row=row, column=column, value=key)
+        label = worksheet.cell(row=row, column=column, value=_clean_xml_text(key))
         label.font = _LABEL_FONT
         label.fill = _META_LABEL_FILL
         label.alignment = _CENTER
@@ -476,8 +496,8 @@ def build_module_report(
     _configure_workbook(workbook)
     generated_at = generated_at or datetime.now()
     workbook.properties.creator = "CreatorHub"
-    workbook.properties.title = report_title
-    workbook.properties.subject = f"{module_name} Excel 导出"
+    workbook.properties.title = _clean_xml_text(report_title)
+    workbook.properties.subject = _clean_xml_text(f"{module_name} Excel 导出")
     _write_module_summary(
         workbook,
         report_title=report_title,
@@ -891,9 +911,9 @@ def _collection_lead_rows(comments: Sequence[Any], content_by_id: Mapping[Any, A
             entry["likes"] += int(_value(row, "like_count", 0) or 0)
         except (TypeError, ValueError):
             pass
-        keyword = str(_value(content, "keyword") or "").strip()
-        if keyword and keyword not in entry["keywords"]:
-            entry["keywords"].append(keyword)
+        for keyword in _value(content, "source_keywords") or [_value(content, "keyword")]:
+            if keyword and keyword not in entry["keywords"]:
+                entry["keywords"].append(keyword)
         try:
             timestamp = int(_value(row, "create_time", 0) or 0)
         except (TypeError, ValueError):
@@ -938,7 +958,12 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
     source_ref = _text(_value(job, "source_ref"))
     keyword_value = _value(job, "keywords", "[]")
     try:
-        keyword_text = ", ".join(json.loads(keyword_value or "[]"))
+        parsed_keywords = json.loads(keyword_value or "[]")
+        keyword_text = (
+            ", ".join(_clean_xml_text(item) for item in parsed_keywords)
+            if isinstance(parsed_keywords, list)
+            else _text(parsed_keywords)
+        )
     except (TypeError, ValueError, json.JSONDecodeError):
         keyword_text = _text(keyword_value)
     if source_type == "keyword":
@@ -949,12 +974,12 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
         report_title = "CreatorHub 内容采集报告"
         source_label = "采集来源"
         source_text = source_name or source_ref or source_type
-    workbook.properties.title = report_title
+    workbook.properties.title = _clean_xml_text(report_title)
     lead_comments = comments if lead_comments is None else lead_comments
     _write_module_summary(
         workbook,
         report_title=report_title,
-        module_name="内容采集",
+        module_name="关键词采集" if source_type == "keyword" else "内容采集",
         detail_sheet="作品",
         record_count=len(contents),
         filters=(
@@ -978,10 +1003,33 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
     for row in contents:
         platform = _text(_value(row, "platform"))
         aweme_id = _text(_value(row, "aweme_id"))
-        url = (f"https://www.xiaohongshu.com/explore/{aweme_id}"
-               if platform == "xhs" else f"https://www.douyin.com/video/{aweme_id}")
+        explicit_url = _text(_value(row, "source_url")).strip()
+        if explicit_url.startswith(("http://", "https://")):
+            url = explicit_url
+        elif platform == "xhs":
+            url = f"https://www.xiaohongshu.com/explore/{aweme_id}"
+        elif platform == "rednote":
+            url = f"https://www.rednote.com/zh/discovery/item/{aweme_id}"
+        elif platform == "kuaishou":
+            url = f"https://www.kuaishou.com/short-video/{aweme_id}"
+        elif platform == "bilibili":
+            url = (
+                f"https://www.bilibili.com/video/{aweme_id}"
+                if aweme_id.upper().startswith("BV1")
+                else f"https://www.bilibili.com/opus/{aweme_id}"
+            )
+        elif platform == "instagram":
+            url = f"https://www.instagram.com/p/{aweme_id}/"
+        elif platform == "twitter":
+            url = f"https://x.com/i/web/status/{aweme_id}"
+        elif platform == "facebook":
+            url = f"https://www.facebook.com/permalink.php?story_fbid={aweme_id}"
+        elif platform == "youtube":
+            url = f"https://www.youtube.com/watch?v={aweme_id}"
+        else:
+            url = f"https://www.douyin.com/video/{aweme_id}"
         content_rows.append((
-            _value(row, "id"), _text(_value(row, "keyword")), platform,
+            _value(row, "id"), _text("、".join(_value(row, "source_keywords")) or _value(row, "keyword")), platform,
             aweme_id, _text(_value(row, "desc")),
             _text(_value(row, "author_name")), _text(_value(row, "media_type")),
             _timestamp(_value(row, "create_time")), _value(row, "like_count", 0),
@@ -989,15 +1037,15 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
             _value(row, "collected_comment_count", 0),
             _text(_value(row, "download_status")),
             _local_path_text(_value(row, "local_path")), url,
-            _text(_value(row, "error")),
+            _text(_value(row, "error")), _text(_value(row, "author_id")),
         ))
     _write_table(
         workbook, "作品",
         ("ID", "来源", "平台", "作品ID", "描述", "作者", "媒体类型",
          "发布时间", "点赞数", "平台评论数", "已采评论数", "下载状态",
-         "本地文件", "作品链接", "错误"),
+         "本地文件", "作品链接", "错误", "作者ID"),
         content_rows,
-        widths=(10, 20, 12, 24, 54, 22, 12, 20, 12, 14, 14, 14, 42, 42, 38),
+        widths=(10, 20, 12, 24, 54, 22, 12, 20, 12, 14, 14, 14, 42, 42, 38, 34),
         date_columns={8}, number_columns={1, 9, 10, 11},
         link_columns={13, 14}, tab_color="E11D48", freeze_panes="E2",
         row_height=36,
@@ -1006,7 +1054,7 @@ def build_keyword_collection_report(job: Any, contents: Sequence[Any],
     for row in comments:
         content = content_by_id.get(_value(row, "content_id"))
         comment_rows.append((
-            _value(row, "id"), _text(_value(content, "keyword")),
+            _value(row, "id"), _text("、".join(_value(content, "source_keywords")) or _value(content, "keyword")),
             _text(_value(row, "platform")), _text(_value(row, "aweme_id")),
             _text(_value(row, "comment_id")), _text(_value(row, "text")),
             _text(_value(row, "user_nickname")),
@@ -1085,12 +1133,16 @@ def _write_summary(
         ("统计口径", "按记录采集时间筛选；作品/评论/弹幕明细保留原始发布时间"),
     ]
     for row, (key, value) in enumerate(metadata, 3):
-        label = worksheet.cell(row=row, column=1, value=key)
+        label = worksheet.cell(row=row, column=1, value=_clean_xml_text(key))
         label.font = _LABEL_FONT
         label.fill = _META_LABEL_FILL
         label.alignment = _CENTER
         label.border = _THIN_BORDER
-        cell = worksheet.cell(row=row, column=2, value=value)
+        cell = worksheet.cell(
+            row=row,
+            column=2,
+            value=_text(value) if isinstance(value, str) else value,
+        )
         cell.font = _BODY_FONT
         cell.alignment = _WRAP
         cell.fill = _META_VALUE_FILL
@@ -1367,6 +1419,426 @@ def build_monitor_report(
         tab_color="8B5CF6",
         freeze_panes="F2",
         row_height=36,
+    )
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _utc_to_local_dt(value: Any) -> datetime | None:
+    dt = _excel_datetime(value)
+    if dt is None:
+        return None
+    from datetime import timedelta as _td
+    return dt + _td(hours=8)
+
+
+def build_growth_watch_report(
+    *,
+    watch: Any,
+    items: Sequence[Any],
+    snapshots: Sequence[Any],
+    alerts: Sequence[Any],
+) -> bytes:
+    """生成单个作品增长监控任务的 4-Sheet 专业 Excel 分析报表。"""
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+
+    scope_labels = {"account": "本账号作品", "creator": "创作者主页", "work": "指定作品"}
+    watch_name = _text(_value(watch, "alias") or _value(watch, "title") or _value(watch, "target_id_ref") or f"任务#{_value(watch, 'id')}")
+
+    _write_table(
+        workbook,
+        "追踪作品现状",
+        (
+            "作品ID", "作品标题", "作者", "发布时间", "在范围内", "作品状态",
+            "播放量", "播放本次新增", "播放增速(/h)",
+            "点赞量", "点赞本次新增", "点赞增速(/h)",
+            "评论数", "收藏数", "分享数",
+            "快照数", "深度补全", "最近采集时间", "作品链接",
+        ),
+        (
+            (
+                _text(_value(it, "item_id")),
+                _text(_value(it, "title")),
+                _text(_value(it, "author_name")),
+                _timestamp(_value(it, "publish_time")),
+                "是" if _value(it, "active_in_scope", True) else "已归档",
+                _text(_value(it, "work_status") or ("0播预警" if _value(it, "zero_play_alerted") else "正常")),
+                _value(it, "play_count"),
+                _value(it, "play_delta"),
+                _value(it, "play_rate_per_hour"),
+                _value(it, "like_count"),
+                _value(it, "like_delta"),
+                _value(it, "like_rate_per_hour"),
+                _value(it, "comment_count"),
+                _value(it, "collect_count"),
+                _value(it, "share_count"),
+                _value(it, "snapshot_count", 0),
+                "是" if _value(it, "detail_enriched", False) else "否",
+                _utc_to_local_dt(_value(it, "last_captured_at")),
+                _text(_value(it, "source_url")),
+            )
+            for it in items
+        ),
+        widths=(22, 42, 18, 20, 10, 16, 14, 14, 14, 14, 14, 14, 12, 12, 12, 10, 10, 20, 44),
+        date_columns={4, 18},
+        number_columns={7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+        number_formats={
+            7: "#,##0", 8: "+#,##0;-#,##0;0", 9: "#,##0.0",
+            10: "#,##0", 11: "+#,##0;-#,##0;0", 12: "#,##0.0",
+            13: "#,##0", 14: "#,##0", 15: "#,##0", 16: "0",
+        },
+        tab_color="0F766E",
+        freeze_panes="C2",
+        row_height=28,
+    )
+
+    title_by_id = {str(_value(it, "item_id")): _text(_value(it, "title")) for it in items}
+    _write_table(
+        workbook,
+        "历史时序快照",
+        (
+            "采集时间", "作品ID", "作品标题",
+            "播放量", "播放新增", "播放增速(/h)",
+            "点赞量", "点赞新增", "点赞增速(/h)",
+            "评论数", "收藏数", "分享数",
+            "间隔(秒)", "基线点", "停机断档", "近似值", "采集源",
+        ),
+        (
+            (
+                _utc_to_local_dt(_value(sp, "captured_at")),
+                _text(_value(sp, "item_id")),
+                title_by_id.get(str(_value(sp, "item_id")), ""),
+                _value(sp, "play_count"),
+                _value(sp, "play_delta"),
+                _value(sp, "play_rate_per_hour"),
+                _value(sp, "like_count"),
+                _value(sp, "like_delta"),
+                _value(sp, "like_rate_per_hour"),
+                _value(sp, "comment_count"),
+                _value(sp, "collect_count"),
+                _value(sp, "share_count"),
+                _value(sp, "interval_seconds", 0),
+                "是" if _value(sp, "is_baseline", False) else "",
+                "是" if _value(sp, "is_gap_break", False) else "",
+                "是" if _value(sp, "is_approx", False) else "",
+                _text(_value(sp, "source")),
+            )
+            for sp in snapshots
+        ),
+        widths=(20, 22, 36, 14, 12, 14, 14, 12, 14, 12, 12, 12, 12, 9, 9, 9, 14),
+        date_columns={1},
+        number_columns={4, 5, 6, 7, 8, 9, 10, 11, 12, 13},
+        number_formats={
+            4: "#,##0", 5: "+#,##0;-#,##0;0", 6: "#,##0.0",
+            7: "#,##0", 8: "+#,##0;-#,##0;0", 9: "#,##0.0",
+            10: "#,##0", 11: "#,##0", 12: "#,##0", 13: "#,##0",
+        },
+        tab_color="2563EB",
+        freeze_panes="D2",
+        row_height=24,
+    )
+
+    _write_table(
+        workbook,
+        "预警与健康记录",
+        (
+            "触发时间", "监控任务", "作品ID", "作品标题", "命中规则 / 异常类型",
+            "当前值", "新增量", "增速(/h)", "是否已推送", "推送结果", "作品链接",
+        ),
+        (
+            (
+                _utc_to_local_dt(_value(al, "created_at")),
+                watch_name,
+                _text(_value(al, "item_id")),
+                _text(_value(al, "work_title")),
+                _text(_value(al, "rule_label")),
+                _value(al, "current_value"),
+                _value(al, "delta_value"),
+                _value(al, "rate_per_hour"),
+                "已推送" if _value(al, "notify_sent", False) else "未推送",
+                _text(_value(al, "notify_detail")),
+                _text(_value(al, "work_url")),
+            )
+            for al in alerts
+        ),
+        widths=(20, 24, 22, 36, 30, 14, 14, 14, 12, 28, 42),
+        date_columns={1},
+        number_columns={6, 7, 8},
+        number_formats={6: "#,##0", 7: "+#,##0;-#,##0;0", 8: "#,##0.0"},
+        tab_color="D97706",
+        freeze_panes="E2",
+        row_height=26,
+    )
+
+    meta_ws = workbook.create_sheet("任务概览", 0)
+    meta_ws.sheet_properties.tabColor = "17324D"
+    meta_rows = [
+        ("监控任务", watch_name),
+        ("平台", _text(_value(watch, "platform"))),
+        ("监控模式", scope_labels.get(str(_value(watch, "scope_kind") or ""), "")),
+        ("当前状态", "运行中" if _value(watch, "enabled", True) else "已暂停"),
+        ("采集间隔(秒)", _value(watch, "interval_seconds", 1800)),
+        ("深度指标补全", "已开启" if _value(watch, "enrich_detail_metrics", False) else "关闭"),
+        ("作品健康/0播告警", "已开启" if _value(watch, "health_alert_enabled", False) else "关闭"),
+        ("追踪作品数", len(items)),
+        ("导出快照条数", len(snapshots)),
+        ("导出预警条数", len(alerts)),
+        ("最近成功采集", _utc_to_local_dt(_value(watch, "last_success_at"))),
+        ("报表生成时间", datetime.now()),
+    ]
+    for r_idx, (k, v) in enumerate(meta_rows, start=1):
+        c1 = meta_ws.cell(r_idx, 1, k)
+        c2 = meta_ws.cell(r_idx, 2, v)
+        c1.fill = _META_LABEL_FILL
+        c1.font = _LABEL_FONT
+        c1.border = _THIN_BORDER
+        c2.fill = _META_VALUE_FILL
+        c2.font = _BODY_FONT
+        c2.border = _THIN_BORDER
+        if isinstance(v, datetime):
+            c2.number_format = "yyyy-mm-dd hh:mm:ss"
+    meta_ws.column_dimensions["A"].width = 22
+    meta_ws.column_dimensions["B"].width = 48
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def build_growth_overview_report(
+    *,
+    watches: Sequence[Any],
+    items: Sequence[Any],
+    alerts: Sequence[Any],
+) -> bytes:
+    """生成跨平台/按平台作品增长监控总览 Excel 报表。"""
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    scope_labels = {"account": "本账号", "creator": "创作者主页", "work": "指定作品"}
+    watch_names = {
+        _value(w, "id"): _text(_value(w, "alias") or _value(w, "title") or _value(w, "target_id_ref") or f"任务#{_value(w, 'id')}")
+        for w in watches
+    }
+
+    _write_table(
+        workbook,
+        "监控任务总览",
+        (
+            "ID", "平台", "模式", "任务名称", "状态", "频率(分钟)",
+            "深度补全", "健康/0播预警", "追踪作品数", "累计快照", "累计预警",
+            "最近成功采集", "最近错误",
+        ),
+        (
+            (
+                _value(w, "id"),
+                _text(_value(w, "platform")),
+                scope_labels.get(str(_value(w, "scope_kind") or ""), ""),
+                watch_names.get(_value(w, "id"), ""),
+                "运行中" if _value(w, "enabled", True) else "已暂停",
+                round(int(_value(w, "interval_seconds", 1800) or 1800) / 60, 1),
+                "是" if _value(w, "enrich_detail_metrics", False) else "否",
+                "是" if _value(w, "health_alert_enabled", False) else "否",
+                _value(w, "tracked_work_count", 0),
+                _value(w, "snapshot_count", 0),
+                _value(w, "alert_count", 0),
+                _utc_to_local_dt(_value(w, "last_success_at")),
+                _text(_value(w, "last_error")),
+            )
+            for w in watches
+        ),
+        widths=(8, 12, 12, 32, 10, 12, 10, 14, 12, 12, 12, 20, 38),
+        date_columns={12},
+        number_columns={1, 6, 9, 10, 11},
+        number_formats={1: "0", 6: "0.0", 9: "#,##0", 10: "#,##0", 11: "#,##0"},
+        tab_color="17324D",
+        freeze_panes="E2",
+        row_height=26,
+    )
+
+    _write_table(
+        workbook,
+        "全部追踪作品",
+        (
+            "所属任务", "平台", "作品ID", "作品标题", "作品状态",
+            "播放量", "播放新增", "播放增速(/h)",
+            "点赞量", "点赞新增", "点赞增速(/h)",
+            "评论数", "收藏数", "分享数", "最近采集时间", "作品链接",
+        ),
+        (
+            (
+                watch_names.get(_value(it, "watch_id"), ""),
+                _text(_value(it, "platform")),
+                _text(_value(it, "item_id")),
+                _text(_value(it, "title")),
+                _text(_value(it, "work_status") or ("0播预警" if _value(it, "zero_play_alerted") else "正常")),
+                _value(it, "play_count"),
+                _value(it, "play_delta"),
+                _value(it, "play_rate_per_hour"),
+                _value(it, "like_count"),
+                _value(it, "like_delta"),
+                _value(it, "like_rate_per_hour"),
+                _value(it, "comment_count"),
+                _value(it, "collect_count"),
+                _value(it, "share_count"),
+                _utc_to_local_dt(_value(it, "last_captured_at")),
+                _text(_value(it, "source_url")),
+            )
+            for it in items
+        ),
+        widths=(24, 12, 22, 40, 16, 14, 12, 14, 14, 12, 14, 12, 12, 12, 20, 42),
+        date_columns={15},
+        number_columns={6, 7, 8, 9, 10, 11, 12, 13, 14},
+        number_formats={
+            6: "#,##0", 7: "+#,##0;-#,##0;0", 8: "#,##0.0",
+            9: "#,##0", 10: "+#,##0;-#,##0;0", 11: "#,##0.0",
+            12: "#,##0", 13: "#,##0", 14: "#,##0",
+        },
+        tab_color="0F766E",
+        freeze_panes="E2",
+        row_height=26,
+    )
+
+    _write_table(
+        workbook,
+        "预警与健康记录",
+        (
+            "触发时间", "所属任务", "平台", "作品标题", "命中规则 / 异常类型",
+            "当前值", "新增量", "增速(/h)", "是否已推送", "推送结果",
+        ),
+        (
+            (
+                _utc_to_local_dt(_value(al, "created_at")),
+                watch_names.get(_value(al, "watch_id"), ""),
+                _text(_value(al, "platform")),
+                _text(_value(al, "work_title")),
+                _text(_value(al, "rule_label")),
+                _value(al, "current_value"),
+                _value(al, "delta_value"),
+                _value(al, "rate_per_hour"),
+                "已推送" if _value(al, "notify_sent", False) else "未推送",
+                _text(_value(al, "notify_detail")),
+            )
+            for al in alerts
+        ),
+        widths=(20, 24, 12, 36, 30, 14, 14, 14, 12, 28),
+        date_columns={1},
+        number_columns={6, 7, 8},
+        number_formats={6: "#,##0", 7: "+#,##0;-#,##0;0", 8: "#,##0.0"},
+        tab_color="D97706",
+        freeze_panes="E2",
+        row_height=26,
+    )
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+
+def build_feed_works_report(
+    works: Sequence[Any],
+    discoveries: Sequence[Any],
+    *,
+    platform_labels: Mapping[str, str] | None = None,
+) -> bytes:
+    """导出多平台首页个性化推荐流结果（Sheet1 去重作品列表 + Sheet2 分账号发现记录）。"""
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    pf_map = dict(platform_labels or {
+        "douyin": "抖音", "xhs": "小红书", "rednote": "海外小红书",
+        "kuaishou": "快手", "shipinhao": "视频号", "tiktok": "TikTok",
+        "bilibili": "哔哩哔哩", "instagram": "Instagram", "twitter": "Twitter / X",
+        "facebook": "Facebook", "youtube": "YouTube",
+    })
+    work_title_map = {
+        int(_value(w, "id") or 0): _text(_value(w, "desc")) or _text(_value(w, "item_id"))
+        for w in works
+    }
+    work_item_map = {
+        int(_value(w, "id") or 0): _text(_value(w, "item_id"))
+        for w in works
+    }
+    dl_labels = {
+        "skipped": "仅采元数据",
+        "pending": "等待下载",
+        "downloading": "下载中",
+        "done": "已下载",
+        "failed": "下载失败",
+    }
+
+    _write_table(
+        workbook,
+        "推荐作品去重列表",
+        (
+            "平台", "作品ID", "标题/正文", "作者", "类型", "发布时间",
+            "点赞", "评论", "收藏", "分享", "播放",
+            "发现次数", "发现账号数", "首次采集时间", "最近采集时间", "下载状态", "作品链接",
+        ),
+        (
+            (
+                pf_map.get(_text(_value(w, "platform")), _text(_value(w, "platform"))),
+                _text(_value(w, "item_id")),
+                _text(_value(w, "desc")),
+                _text(_value(w, "author_name")),
+                "图集" if _text(_value(w, "media_type")) == "images" else ("纯文本" if _text(_value(w, "media_type")) == "text" else "视频"),
+                datetime.fromtimestamp(int(_value(w, "publish_time") or 0)) if int(_value(w, "publish_time") or 0) > 0 else "",
+                _value(w, "like_count"),
+                _value(w, "comment_count"),
+                _value(w, "collect_count"),
+                _value(w, "share_count"),
+                _value(w, "play_count"),
+                int(_value(w, "discovery_count") or 1),
+                int(_value(w, "distinct_account_count") or 1),
+                _utc_to_local_dt(_value(w, "first_seen_at")),
+                _utc_to_local_dt(_value(w, "last_seen_at")),
+                dl_labels.get(_text(_value(w, "download_status")), _text(_value(w, "download_status"))),
+                _text(_value(w, "source_url")),
+            )
+            for w in works
+        ),
+        widths=(12, 22, 42, 18, 8, 20, 12, 12, 12, 12, 14, 10, 12, 20, 20, 12, 44),
+        date_columns={6, 14, 15},
+        number_columns={7, 8, 9, 10, 11, 12, 13},
+        number_formats={
+            7: "#,##0", 8: "#,##0", 9: "#,##0", 10: "#,##0", 11: "#,##0",
+            12: "#,##0", 13: "#,##0",
+        },
+        tab_color="16A34A",
+        freeze_panes="D2",
+        row_height=26,
+    )
+
+    _write_table(
+        workbook,
+        "分账号发现记录",
+        (
+            "发现时间", "平台", "发现账号", "捕获方式", "频道", "推荐顺位",
+            "作品ID", "作品标题", "当时互动快照",
+        ),
+        (
+            (
+                _utc_to_local_dt(_value(d, "discovered_at")),
+                pf_map.get(_text(_value(d, "platform")), _text(_value(d, "platform"))),
+                _text(_value(d, "account_label")) or (f"账号 #{_value(d, 'account_id')}" if _value(d, "account_id") else "本机微信通道"),
+                "被动旁路" if _text(_value(d, "capture_mode")) == "passive" else "主动采集",
+                _text(_value(d, "feed_channel")) or "recommend",
+                int(_value(d, "position") or 0),
+                work_item_map.get(int(_value(d, "work_id") or 0), ""),
+                work_title_map.get(int(_value(d, "work_id") or 0), ""),
+                _text(_value(d, "metrics_snapshot_json")),
+            )
+            for d in discoveries
+        ),
+        widths=(20, 12, 20, 12, 12, 10, 22, 40, 36),
+        date_columns={1},
+        number_columns={6},
+        number_formats={6: "#,##0"},
+        tab_color="2563EB",
+        freeze_panes="D2",
+        row_height=24,
     )
 
     output = BytesIO()
