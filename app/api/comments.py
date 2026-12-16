@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import logging
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field as PydanticField
@@ -31,6 +32,7 @@ from app.services import metadata as metadata_service
 from app.services import watch_records as watch_records_service
 
 router = APIRouter()
+_log = logging.getLogger("creatorhub.comments")
 
 
 # ─────────── 评论监控(独立实体)───────────
@@ -278,7 +280,7 @@ async def add_watch(body: WatchIn):
                     resolve_rednote_note, target_input, app_runtime.cfg.engine.user_agent, proxy=eff_proxy
                 )
                 if not ref:
-                    raise HTTPException(400, "无法解析海外小红书笔记,请粘贴 www.rednote.com/zh/discovery/item/... 笔记链接或 24 位 note_id")
+                    raise HTTPException(400, "无法解析海外小红书笔记，请粘贴 rednote.com / xiaohongshu.com 笔记链接、xhslink 短链或 24 位 note_id")
                 aweme_id, xsec_token = ref.note_id, ref.xsec_token
             title = "笔记 " + aweme_id
         else:
@@ -286,7 +288,7 @@ async def add_watch(body: WatchIn):
                 resolve_rednote_user, target_input, app_runtime.cfg.engine.user_agent, proxy=eff_proxy
             )
             if not ref:
-                raise HTTPException(400, "无法解析海外小红书创作者,请粘贴 www.rednote.com/zh/user/profile/... 主页链接或 24 位 user_id")
+                raise HTTPException(400, "无法解析海外小红书创作者，请粘贴 rednote.com / xiaohongshu.com 主页链接、xhslink 短链或 24 位 user_id")
             sec_uid, xsec_token = ref.user_id, ref.xsec_token
         mode = "public"
     elif platform == "kuaishou":
@@ -725,7 +727,7 @@ async def scan_watch_now(wid: int, async_mode: bool = False):
         is_adspower = str(getattr(acc, "browser_backend", "") or "").strip().lower() == "adspower"
 
     if not async_mode:
-        result = await app_runtime.engine.scan_comment_watch(wid)
+        result = await app_runtime.engine.scan_comment_watch(wid, interactive_read=True)
         if isinstance(result, dict):
             if result.get("skipped") and not result.get("new_comments"):
                 raise HTTPException(400, str(result.get("reason") or result.get("error") or "本轮抓取已跳过"))
@@ -767,7 +769,7 @@ async def scan_watch_now(wid: int, async_mode: bool = False):
 
     async def _runner():
         try:
-            res = await app_runtime.engine.scan_comment_watch(wid)
+            res = await app_runtime.engine.scan_comment_watch(wid, interactive_read=True)
             if not isinstance(res, dict):
                 res = {"ok": True, "new_comments": 0}
             err = str(res.get("error") or "")
@@ -777,9 +779,25 @@ async def scan_watch_now(wid: int, async_mode: bool = False):
                 skip_note = res.get("skipped") if isinstance(res.get("skipped"), str) else ""
                 phase_label = str(res.get("reason") or err or skip_note or "本轮抓取已跳过")
                 st = "skipped"
+                if skip_note != "正在抓取中":
+                    _log.warning(
+                        "手动评论抓取被跳过 watch=%s (%s, account=%s, signal=%s): %s",
+                        wid,
+                        platform,
+                        account_id or "-",
+                        str(res.get("signal") or "-"),
+                        phase_label,
+                    )
             elif (not res.get("ok") or err) and not added:
                 phase_label = "评论抓取未成功"
                 st = "failed"
+                _log.warning(
+                    "手动评论抓取失败 watch=%s (%s, account=%s): %s",
+                    wid,
+                    platform,
+                    account_id or "-",
+                    err or phase_label,
+                )
             else:
                 suffix = f"（{hint}）" if (not added and hint) else ""
                 phase_label = f"完成 · 新增 {added} 条评论{suffix}"
